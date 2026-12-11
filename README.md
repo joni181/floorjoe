@@ -1,6 +1,6 @@
 # Floorjoe
 
-Floorjoe is an original digital grid card game for 2–8 players. The Rust server owns the decks, grids, turn order, and scores. Each player uses their own device and the center device has one shared session for the draw and discard piles.
+Floorjoe is a digital grid card game for 2–8 players. The Rust server owns the decks, grids, turn order, and scores. Each player uses their own device and the center device has one shared session for the draw and discard piles.
 
 ## Play on your devices
 
