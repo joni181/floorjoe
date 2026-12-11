@@ -32,7 +32,7 @@ let placeMode: PlaceMode = 'exchange';
 let dialog: { kind: NonNullable<Dialog>['kind']; openedAt: number } | null = null;
 let dialogTimer: number | undefined;
 /** The confirm button stays disabled this long so a stray tap cannot end the game or close the lobby. */
-const CONFIRM_DELAY = { end: 3_000, close: 2_000 };
+const CONFIRM_DELAY = { end: 3_000, close: 2_000, pair: 0 };
 let menu: Menu = null;
 let session: Session | null = null;
 let snapshot: Snapshot | null = null;
@@ -96,6 +96,7 @@ function render(previous?: Snapshot | null): void {
     inGame,
     menu,
     canEnd: inGame && isHost() && snapshot!.phase.type !== 'finished',
+    canPair: inGame && isHost() && Boolean(session?.pileToken),
   }));
   let html: string;
   if (!role) html = landing();
@@ -158,7 +159,10 @@ function receive(current: Snapshot): void {
   const previous = snapshot;
   snapshot = current;
   // A confirmation only makes sense in the phase it was opened in.
-  const stillValid = dialog?.kind === 'end' ? phase.type !== 'lobby' && phase.type !== 'finished' : phase.type === 'lobby';
+  const stillValid = dialog?.kind === 'end' ? phase.type !== 'lobby' && phase.type !== 'finished'
+    // In the lobby the pairing link is already on the screen.
+    : dialog?.kind === 'pair' ? phase.type !== 'lobby'
+    : phase.type === 'lobby';
   if (dialog && !stillValid) closeDialog(false);
   render(previous);
 }
@@ -188,7 +192,7 @@ function closeDialog(rerender = true): void {
   clearInterval(dialogTimer);
   if (!rerender) return;
   render();
-  const opener = kind === 'end' ? top.querySelector<HTMLElement>('[data-action="menu"]') : screen.querySelector<HTMLElement>('[data-action="close-lobby"]');
+  const opener = kind === 'close' ? screen.querySelector<HTMLElement>('[data-action="close-lobby"]') : top.querySelector<HTMLElement>('[data-action="menu"]');
   opener?.focus();
 }
 
@@ -439,6 +443,7 @@ document.addEventListener('click', (event) => {
     case 'next-round': return void play({ type: 'next_round' });
     case 'back-to-lobby': return void play({ type: 'back_to_lobby' });
     case 'end-open': return openDialog('end');
+    case 'pair-open': return openDialog('pair');
     case 'dialog-cancel': return closeDialog();
     case 'dialog-confirm': {
       if (!dialog || dialogState()?.secondsLeft !== 0) return;

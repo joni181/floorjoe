@@ -12,7 +12,7 @@ docker run --rm -p 8080:8080 floorjoe-server
 On the server computer, open `http://localhost:8080`. On other devices connected to the same network, open the server's LAN address, for example `http://192.168.1.20:8080`. Use the LAN address on the host's device as well so its invite and pairing links work on the other devices.
 
 1. On a player device, create a room. Invite the other players with the room code or player link. Players can leave the lobby before the game starts or once it has ended, and the host can close it for everyone.
-2. On the center device, open the private pairing link from the host's lobby. Keep the center screen where all players can reach it.
+2. On the center device, open the private pairing link from the host's lobby. Keep the center screen where all players can reach it. If the game started without one, the host can show the pairing link again from the menu in the header.
 3. When everyone has joined, the host starts the game. Each player turns over two cards on their own screen.
 4. On each turn, choose a pile on the center screen. The active player then swaps the card into their layout, or discards a drawn card and turns over a face-down card.
 5. After each round's scores appear, the host deals the next round. The host can also end the game early from the menu in the header. When the game ends, the host can start a rematch with the same players and center device, or reopen the lobby so new players can join.

@@ -9,7 +9,7 @@ export type Draft = { name: string; room: string; pairing: string };
 /** What tapping a card does after drawing from the draw pile. */
 export type PlaceMode = 'exchange' | 'reject';
 /** A confirmation popup: ending the game or closing the lobby, with the seconds left before it can be confirmed. */
-export type Dialog = { kind: 'end' | 'close'; secondsLeft: number } | null;
+export type Dialog = { kind: 'end' | 'close' | 'pair'; secondsLeft: number } | null;
 /** The open header dropdown: the language picker or the in-game menu. */
 export type Menu = 'lang' | 'main' | null;
 export type HeaderState = {
@@ -20,6 +20,8 @@ export type HeaderState = {
   inGame: boolean;
   menu: Menu;
   canEnd: boolean;
+  /** The host can show the center pairing link during the game. */
+  canPair: boolean;
 };
 
 export function escape(text: string | number): string {
@@ -64,13 +66,14 @@ function languagePicker(open: boolean): string {
   </div>`;
 }
 
-function gameMenu(open: boolean, canEnd: boolean): string {
+function gameMenu(open: boolean, canEnd: boolean, canPair: boolean): string {
   return `<div class="dropdown">
     <button type="button" class="dropdown-toggle menu-toggle" data-action="menu" aria-haspopup="menu" aria-expanded="${open}" aria-label="${t.menu}"><span class="burger" aria-hidden="true"><i></i><i></i><i></i></span></button>
     ${open ? `<div class="dropdown-scrim" data-action="menu-dismiss"></div><div class="dropdown-panel" role="menu">
       <div role="group" aria-label="${t.language}">${LANGUAGES.map((option) =>
         `<button type="button" role="menuitemradio" aria-checked="${option.code === lang}" data-action="lang" data-lang="${option.code}" lang="${option.code}">${option.flag}<span>${option.name}</span></button>`).join('')}</div>
       <hr>
+      ${canPair ? `<button type="button" role="menuitem" aria-haspopup="dialog" data-action="pair-open">${t.pairCenterScreen}</button>` : ''}
       ${canEnd ? `<button type="button" role="menuitem" aria-haspopup="dialog" data-action="end-open">${t.endGame}</button>` : ''}
       <button type="button" role="menuitem" data-action="leave">${t.leaveDevice}</button>
     </div>` : ''}
@@ -78,11 +81,11 @@ function gameMenu(open: boolean, canEnd: boolean): string {
 }
 
 export function header(state: HeaderState): string {
-  const { role, room, inGame, menu, canEnd } = state;
+  const { role, room, inGame, menu, canEnd, canPair } = state;
   return `<div class="top-inner">
     <a class="wordmark" href="/" aria-label="${t.home}"><span class="brand-mark" aria-hidden="true"></span>Floorjoe</a>
     <div class="top-meta">
-      ${inGame ? gameMenu(menu === 'main', canEnd) : `
+      ${inGame ? gameMenu(menu === 'main', canEnd, canPair) : `
         ${room ? `<span class="room-label">${t.room} <b>${escape(room)}</b></span>` : ''}
         ${!room && role ? `<a class="top-link" href="/">${t.switchScreen}</a>` : ''}
         ${languagePicker(menu === 'lang')}`}
@@ -499,6 +502,30 @@ function results(snapshot: Snapshot, phase: RoundOver | Finished, enabled: boole
   </section>`;
 }
 
+/** The center pairing link, for a center screen that joins after the game started. */
+function pairDialog(session: Session): string {
+  const url = centerInvite(session.room, session.pileToken!);
+  return `<div class="modal-backdrop" data-action="dialog-cancel">
+    <div class="modal pair-modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title" aria-describedby="dialog-text" data-action="modal">
+      <h2 id="dialog-title">${t.pairCenterScreen}</h2>
+      <p id="dialog-text">${t.pairText}</p>
+      <div class="pair-details">
+        <canvas class="invite-qr" role="img" aria-label="${t.centerQr}" data-qr="${escape(url)}"></canvas>
+        <div>
+          <label class="link-field"><span>${t.centerLink}</span><input aria-label="${t.centerLink}" readonly value="${escape(url)}" /></label>
+          <div class="link-actions">
+            <button type="button" class="button outline small" data-action="copy">${t.copyLink}</button>
+            <a class="text-link" href="${escape(url)}" target="_blank" rel="noopener noreferrer">${t.openCenter}</a>
+          </div>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="button primary small" data-action="dialog-cancel">${t.close}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
 function confirmDialog(dialog: NonNullable<Dialog>): string {
   const waiting = dialog.secondsLeft > 0;
   const end = dialog.kind === 'end';
@@ -524,7 +551,10 @@ export function roomView(
     : phase.type === 'round_over' || phase.type === 'finished' ? results(snapshot, phase, enabled)
     : playing(snapshot, enabled, mode);
 
-  return `${contents}${dialog ? confirmDialog(dialog) : ''}`;
+  const popup = !dialog ? ''
+    : dialog.kind === 'pair' ? (session.pileToken ? pairDialog(session) : '')
+    : confirmDialog(dialog);
+  return `${contents}${popup}`;
 }
 
 export function connectionScreen(status: LinkStatus): string {

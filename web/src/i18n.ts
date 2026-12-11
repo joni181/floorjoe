@@ -53,6 +53,9 @@ type Strings = {
   startGame: string;
   needTwo: string;
   closeLobby: string;
+  pairCenterScreen: string;
+  pairText: string;
+  close: string;
   leaveLobby: string;
   closeTitle: string;
   closeText: string;
@@ -233,6 +236,9 @@ const en: Strings = {
   startGame: 'Start game',
   needTwo: 'At least two players are needed.',
   closeLobby: 'Close lobby',
+  pairCenterScreen: 'Pair center screen',
+  pairText: 'Scan this on the device in the middle of the table, or open the private link there. The game continues where it is.',
+  close: 'Close',
   leaveLobby: 'Leave lobby',
   closeTitle: 'Close the lobby?',
   closeText: 'Everyone goes back to the start screen and the room code stops working.',
@@ -423,6 +429,9 @@ const de: Strings = {
   startGame: 'Spiel starten',
   needTwo: 'Es werden mindestens zwei Spieler gebraucht.',
   closeLobby: 'Lobby schließen',
+  pairCenterScreen: 'Tischbildschirm koppeln',
+  pairText: 'Scanne den Code mit dem Gerät in der Tischmitte oder öffne dort den privaten Link. Das Spiel läuft einfach weiter.',
+  close: 'Schließen',
   leaveLobby: 'Lobby verlassen',
   closeTitle: 'Lobby schließen?',
   closeText: 'Alle kehren zum Startbildschirm zurück und der Raumcode wird ungültig.',

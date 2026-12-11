@@ -518,6 +518,9 @@ input::placeholder { color: #44395fbb; }
 }
 .modal h2 { font-size: 2.1rem; }
 .modal p { color: var(--quiet); }
+.pair-modal { width: min(100%, 30rem); }
+.pair-details { display: grid; grid-template-columns: 8rem minmax(0, 1fr); align-items: start; gap: .9rem; margin-bottom: 1.2rem; }
+@media (max-width: 390px) { .pair-details { grid-template-columns: minmax(0, 1fr); } .pair-details .invite-qr { width: 10rem; margin-inline: auto; } }
 .modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .7rem; }
 .button.danger { position: relative; overflow: hidden; min-width: 9.5rem; }
 .button.danger:not(:disabled) { background: var(--danger); border-color: var(--danger); color: var(--paper); }
