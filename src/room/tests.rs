@@ -1,6 +1,6 @@
 use super::{
-    COLUMNS, Card, Cell, CellView, FinalTurns, Game, Layout, PhaseView, Pile, ROWS, Rejection,
-    RoundScore, Step, deck,
+    COLUMNS, Card, Cell, CellView, FinalTurns, Game, LastMove, Layout, MoveKind, PhaseView, Pile,
+    ROWS, Rejection, RemovedColumn, RoundScore, Step, deck,
 };
 
 /// A layout with every card face up except the listed positions.
@@ -178,7 +178,7 @@ fn a_discard_pile_card_must_be_exchanged_into_any_position() {
             active_player_id: 0,
             final_turns: None,
             source: Pile::Discard,
-            taken_card: Some(9)
+            card: 9
         }
     );
     assert_eq!(game.reject(0, 1, 0), Err(Rejection::MustExchange));
@@ -188,6 +188,11 @@ fn a_discard_pile_card_must_be_exchanged_into_any_position() {
     game.exchange(0, 0, 0).unwrap();
     assert_eq!(game.layout_view(0)[0][0], CellView::Card(9));
     assert_eq!(hidden_positions(&game, 0).len(), 8);
+    let last_move = game.last_move.clone().unwrap();
+    assert_eq!(
+        (last_move.source, last_move.discarded, last_move.discarded_was_hidden),
+        (Pile::Discard, 12, false)
+    );
     assert_eq!(game.discard, [4, 12]);
     assert_eq!(game.active, 1);
     assert!(matches!(game.step, Step::ChoosePile));
@@ -204,7 +209,7 @@ fn a_drawn_card_can_replace_a_hidden_card_without_an_extra_reveal() {
         game.phase(),
         PhaseView::PlaceCard {
             source: Pile::Draw,
-            taken_card: None,
+            card: -2,
             ..
         }
     ));
@@ -225,6 +230,21 @@ fn rejecting_a_drawn_card_reveals_a_hidden_card() {
     assert_eq!(game.reject(0, 0, 4), Err(Rejection::InvalidPosition));
     game.reject(0, 1, 2).unwrap();
     assert_eq!(game.layout_view(0)[1][2], CellView::Card(8));
+    assert_eq!(
+        game.last_move,
+        Some(LastMove {
+            id: 1,
+            player_id: 0,
+            kind: MoveKind::Reject,
+            source: Pile::Draw,
+            row: 1,
+            column: 2,
+            shown: 8,
+            discarded: 9,
+            discarded_was_hidden: false,
+            removed_columns: Vec::new(),
+        })
+    );
     assert_eq!(game.layout_view(0)[0][0], CellView::Card(12));
     assert_eq!(game.discard, [4, 9]);
     assert_eq!(game.active, 1);
@@ -242,6 +262,21 @@ fn an_exchange_that_completes_a_column_discards_the_replaced_card_first() {
     take(&mut game, Pile::Draw, 8);
     game.exchange(0, 2, 0).unwrap();
     assert_eq!(game.discard, [11, 5, 8, 8, 8]);
+    assert_eq!(
+        game.last_move,
+        Some(LastMove {
+            id: 1,
+            player_id: 0,
+            kind: MoveKind::Exchange,
+            source: Pile::Draw,
+            row: 2,
+            column: 0,
+            shown: 8,
+            discarded: 5,
+            discarded_was_hidden: true,
+            removed_columns: vec![RemovedColumn { column: 0, card: 8 }],
+        })
+    );
     let view = game.layout_view(0);
     assert!((0..ROWS).all(|row| view[row][0] == CellView::Removed));
     assert_eq!(view[0][1], CellView::Card(1));
@@ -464,7 +499,20 @@ fn the_previous_finisher_starts_the_next_round_after_setup() {
     assert_eq!(next_player_id, 1);
     let totals = game.totals.clone();
 
+    game.last_move = game.last_move.take().or(Some(LastMove {
+        id: 9,
+        player_id: 0,
+        kind: MoveKind::Reject,
+        source: Pile::Draw,
+        row: 0,
+        column: 0,
+        shown: 1,
+        discarded: 2,
+        discarded_was_hidden: false,
+        removed_columns: Vec::new(),
+    }));
     game.next_round().unwrap();
+    assert_eq!(game.last_move, None, "a new deal has no last move");
     assert_eq!(game.next_round(), Err(Rejection::WrongPhase));
     assert_eq!(game.round, 2);
     assert_eq!(game.totals, totals, "cumulative scores carry over");
@@ -499,7 +547,8 @@ fn the_game_ends_when_a_recorded_total_reaches_100_and_the_lowest_total_wins() {
         game.phase(),
         PhaseView::Finished {
             round: 1,
-            winners: vec![1, 2]
+            winners: vec![1, 2],
+            ended_early: false
         }
     );
     assert_eq!(game.next_round(), Err(Rejection::WrongPhase));
@@ -525,4 +574,27 @@ fn refilling_draw_pile_preserves_the_latest_discard() {
     game.choose_pile(Pile::Discard).unwrap();
     assert!(matches!(game.step, Step::Holding { card: 10, .. }));
     assert_eq!(game.draw.len(), 3);
+}
+
+#[test]
+fn the_host_can_end_the_game_early_without_scoring_the_current_round() {
+    let mut game = playing(3, 1);
+    game.totals = vec![30, 12, 12];
+    take(&mut game, Pile::Draw, 7);
+
+    game.end_early().unwrap();
+    assert!(game.finished());
+    assert_eq!(
+        game.phase(),
+        PhaseView::Finished {
+            round: 1,
+            winners: vec![1, 2],
+            ended_early: true
+        }
+    );
+    assert_eq!(game.totals, [30, 12, 12], "the unfinished round is not scored");
+    assert_eq!(game.end_early(), Err(Rejection::WrongPhase));
+    assert_eq!(game.next_round(), Err(Rejection::WrongPhase));
+    assert_eq!(game.exchange(1, 0, 0), Err(Rejection::WrongPhase));
+    assert_eq!(game.choose_pile(Pile::Draw), Err(Rejection::WrongPhase));
 }

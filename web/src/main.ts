@@ -8,9 +8,12 @@ import {
   command, connectRoom, createRoom, getRoom, joinRoom, loadSession, RequestError, saveSession, validCode, validToken,
   type Action, type LinkStatus, type Role, type Session, type Snapshot,
 } from './api';
+import { capture, play as animate } from './effects';
+import { errorMessage, setLang, t, type Lang } from './i18n';
+import { morph } from './morph';
 import {
   connectionScreen, header, landing, pileEntry, playerEntry, roomView,
-  type Draft, type EntryMode, type InviteKind, type PlaceMode,
+  type Draft, type EndDialog, type EntryMode, type InviteKind, type PlaceMode,
 } from './views';
 
 const top = document.querySelector<HTMLElement>('#top')!;
@@ -23,8 +26,11 @@ const draft: Draft = { name: '', room: validCode(initialRoom) ? initialRoom : ''
 
 let mode: EntryMode = draft.room ? 'join' : 'host';
 let inviteKind: InviteKind = 'players';
-let roomLinks = false;
 let placeMode: PlaceMode = 'exchange';
+/** When the host opened the end-game confirmation, if it is open. */
+let endOpenedAt: number | null = null;
+let endTimer: number | undefined;
+const END_CONFIRM_DELAY = 3_000;
 let session: Session | null = null;
 let snapshot: Snapshot | null = null;
 let connection: ReturnType<typeof connectRoom> | null = null;
@@ -71,17 +77,29 @@ function focusSelector(): string | null {
   return action ? `[data-action="${action}"]` : null;
 }
 
-function render(): void {
+/**
+ * Show the current state. The screen is patched in place so that nothing flashes or jumps.
+ * Pass the snapshot that was showing before to animate the change from it.
+ */
+function render(previous?: Snapshot | null): void {
   const selection = focusSelector();
-  top.innerHTML = header(role, session?.room, status);
-  if (!role) screen.innerHTML = landing();
-  else if (!session) screen.innerHTML = role === 'player' ? playerEntry(mode, draft, busy) : pileEntry(draft, busy);
-  else if (!snapshot || status === 'expired') screen.innerHTML = connectionScreen(status);
-  else screen.innerHTML = roomView(snapshot, session, inviteKind, status === 'live' && !busy, roomLinks, placeMode);
+  morph(top, header(role, session?.room, status));
+  let html: string;
+  if (!role) html = landing();
+  else if (!session) html = role === 'player' ? playerEntry(mode, draft, busy) : pileEntry(draft, busy);
+  else if (!snapshot || status === 'expired') html = connectionScreen(status);
+  // A pending request does not disable the table: `play` ignores taps until it settles.
+  else html = roomView(snapshot, session, inviteKind, status === 'live', placeMode, endDialog());
+
+  const before = previous && snapshot ? capture(screen) : null;
+  morph(screen, html);
 
   // Keep the focus on an input or button that remains available after a live update.
-  if (selection) screen.querySelector<HTMLElement>(selection)?.focus({ preventScroll: true });
+  if (selection && !screen.contains(document.activeElement)) {
+    screen.querySelector<HTMLElement>(selection)?.focus({ preventScroll: true });
+  }
   drawCodes();
+  if (before && previous && snapshot) animate(previous, snapshot, before, screen);
 }
 
 function receive(current: Snapshot): void {
@@ -89,7 +107,7 @@ function receive(current: Snapshot): void {
   if (current.you.role !== role) {
     connection?.close();
     status = 'expired';
-    showNotice('This link is for a different screen. Ask the host for the correct link.', true);
+    showNotice(t.wrongScreen, true);
     render();
     return;
   }
@@ -99,8 +117,36 @@ function receive(current: Snapshot): void {
   const sameTurn = phase.type === 'place_card' && before?.type === 'place_card'
     && before.round === phase.round && before.active_player_id === phase.active_player_id;
   if (!sameTurn) placeMode = 'exchange';
+  const previous = snapshot;
   snapshot = current;
+  if (phase.type === 'lobby' || phase.type === 'finished') closeEndDialog(false);
+  render(previous);
+}
+
+function endDialog(): EndDialog {
+  if (endOpenedAt === null) return null;
+  return { secondsLeft: Math.max(0, Math.ceil((END_CONFIRM_DELAY - (performance.now() - endOpenedAt)) / 1_000)) };
+}
+
+/** The confirm button stays disabled for a few seconds so a stray tap cannot end the game. */
+function openEndDialog(): void {
+  endOpenedAt = performance.now();
+  clearInterval(endTimer);
+  endTimer = window.setInterval(() => {
+    render();
+    if (!endDialog()?.secondsLeft) clearInterval(endTimer);
+  }, 200);
   render();
+  screen.querySelector<HTMLElement>('.modal [data-action="end-cancel"]')?.focus();
+}
+
+function closeEndDialog(rerender = true): void {
+  if (endOpenedAt === null) return;
+  endOpenedAt = null;
+  clearInterval(endTimer);
+  if (!rerender) return;
+  render();
+  screen.querySelector<HTMLElement>('[data-action="end-open"]')?.focus();
 }
 
 /** Tapping a card reveals it during setup, or plays the held card on it during a turn. */
@@ -124,7 +170,7 @@ function attach(newSession: Session): void {
   connection = connectRoom(newSession, receive, (updated) => {
     if (status === updated) return;
     status = updated;
-    if (updated === 'reconnecting') showNotice('Connection lost. Reconnecting to the table…', true);
+    if (updated === 'reconnecting') showNotice(t.reconnectingNotice, true);
     else showNotice();
     render();
   });
@@ -138,7 +184,6 @@ function clearSeat(): void {
   snapshot = null;
   status = 'connecting';
   draft.pairing = '';
-  roomLinks = false;
   history.replaceState(null, '', location.pathname);
   showNotice();
   render();
@@ -147,12 +192,12 @@ function clearSeat(): void {
 function parsePairing(text: string): Session {
   const url = new URL(text, location.origin);
   if (url.origin !== location.origin) {
-    throw new Error('Open the same Floorjoe address as the host, then paste the link again.');
+    throw new Error(t.sameAddress);
   }
   const room = (url.searchParams.get('room') ?? '').toUpperCase();
   const token = new URLSearchParams(url.hash.slice(1)).get('token') ?? '';
   if (url.pathname.replace(/\/$/, '') !== '/pile' || !validCode(room) || !validToken(token)) {
-    throw new Error('Paste the complete center link from the host.');
+    throw new Error(t.completeLink);
   }
   return { room, token };
 }
@@ -163,7 +208,7 @@ function initialize(): void {
     const pairing = location.href;
     history.replaceState(null, '', location.pathname);
     try { return attach(parsePairing(pairing)); }
-    catch (error) { showNotice(error instanceof Error ? error.message : 'Ask the host for a new pairing link.', true); }
+    catch (error) { showNotice(error instanceof Error ? error.message : t.newPairing, true); }
     return render();
   }
   const saved = loadSession(role);
@@ -195,17 +240,17 @@ async function enter(form: string | undefined): Promise<void> {
     if (form === 'host') attach(await createRoom(draft.name.trim()));
     else if (form === 'join') {
       const room = draft.room.trim();
-      if (!validCode(room)) throw new Error('Enter the six-character room code on the host’s screen.');
+      if (!validCode(room)) throw new Error(t.enterCode);
       attach(await joinRoom(room, draft.name.trim()));
     } else if (form === 'pair') {
       const pairing = parsePairing(draft.pairing.trim());
       const paired = await getRoom(pairing);
-      if (paired.you.role !== 'pile') throw new Error('Ask the host for the center link.');
+      if (paired.you.role !== 'pile') throw new Error(t.askForCenter);
       attach(pairing);
       receive(paired);
     }
   } catch (error) {
-    showNotice(error instanceof Error ? error.message : 'Could not join this table.', true);
+    showNotice(errorMessage(error, t.couldNotJoin), true);
   } finally {
     busy = false;
     render();
@@ -222,9 +267,9 @@ async function play(action: Action): Promise<void> {
   } catch (error) {
     if (error instanceof RequestError && error.code === 'stale_revision') {
       await connection?.refresh();
-      showNotice('The turn changed. Check the table and try again.', true);
+      showNotice(t.turnChanged, true);
     } else {
-      showNotice(error instanceof Error ? error.message : 'That move could not be played.', true);
+      showNotice(errorMessage(error, t.moveFailed), true);
     }
   } finally {
     busy = false;
@@ -238,7 +283,7 @@ async function copyLink(): Promise<void> {
   if (navigator.clipboard) {
     try {
       await navigator.clipboard.writeText(field.value);
-      showNotice('Link copied.');
+      showNotice(t.linkCopied);
       return;
     } catch { /* The field remains selectable on restricted connections. */ }
   }
@@ -246,7 +291,7 @@ async function copyLink(): Promise<void> {
   field.select();
   let copied = false;
   try { copied = document.execCommand('copy'); } catch { /* Offer manual copying instead. */ }
-  showNotice(copied ? 'Link copied.' : 'Link selected. Copy it from the field.');
+  showNotice(copied ? t.linkCopied : t.linkSelected);
 }
 
 screen.addEventListener('click', (event) => {
@@ -264,17 +309,21 @@ screen.addEventListener('click', (event) => {
       inviteKind = action === 'invite-players' ? 'players' : 'center';
       showNotice();
       return render();
-    case 'room-links':
-      roomLinks = !roomLinks;
-      return render();
     case 'copy': return void copyLink();
     case 'retry': return connection?.retry();
     case 'forget': return clearSeat();
     case 'leave':
-      if (!snapshot || window.confirm('Leave this seat on this device? Your place at the table will stay reserved.')) clearSeat();
+      if (!snapshot || window.confirm(t.leaveConfirm)) clearSeat();
       return;
     case 'start': case 'rematch': return void play({ type: action });
     case 'next-round': return void play({ type: 'next_round' });
+    case 'back-to-lobby': return void play({ type: 'back_to_lobby' });
+    case 'end-open': return openEndDialog();
+    case 'end-cancel': return closeEndDialog();
+    case 'end-confirm':
+      if (endDialog()?.secondsLeft !== 0) return;
+      closeEndDialog(false);
+      return void play({ type: 'end_game' });
     case 'draw': case 'discard': return void play({ type: 'choose_pile', source: action });
     case 'mode-exchange': case 'mode-reject':
       placeMode = action === 'mode-reject' ? 'reject' : 'exchange';
@@ -284,6 +333,23 @@ screen.addEventListener('click', (event) => {
       return void (move && play(move));
     }
   }
+});
+
+// The language switch lives in the header, outside the screen.
+top.addEventListener('click', (event) => {
+  if (!(event.target instanceof Element)) return;
+  const target = event.target.closest<HTMLElement>('[data-action="lang"]');
+  const next = target?.dataset.lang;
+  if (next !== 'en' && next !== 'de') return;
+  setLang(next as Lang);
+  // A notice stays in the language it was shown in, so only the connection warning is kept.
+  showNotice(status === 'reconnecting' ? t.reconnectingNotice : '', true);
+  render();
+  top.querySelector<HTMLElement>(`[data-lang="${next}"]`)?.focus({ preventScroll: true });
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && endOpenedAt !== null) closeEndDialog();
 });
 
 document.addEventListener('visibilitychange', () => {

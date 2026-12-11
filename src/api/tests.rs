@@ -342,6 +342,7 @@ async fn one_pile_request_wins_and_only_the_active_player_can_see_and_place_its_
     assert_eq!(host["players"][0]["layout"], hidden_grid());
     assert_eq!(host["players"][1]["total"], 0);
     assert_eq!(host["rounds"], json!([]));
+    assert_eq!(host["last_move"], Value::Null);
     assert!(host["you"].get("token").is_none());
     assert_eq!(pile["piles"]["draw_count"], 150 - 24 - 1);
     assert!(pile["piles"]["discard_top"].is_number());
@@ -427,7 +428,7 @@ async fn one_pile_request_wins_and_only_the_active_player_can_see_and_place_its_
         accepted["phase"],
         json!({
             "type":"place_card", "round":1, "active_player_id":active, "final_turns":null,
-            "source":"discard", "taken_card":taken,
+            "source":"discard", "card":taken,
         })
     );
     let pending = next_snapshot(active_socket, current).await;
@@ -467,6 +468,12 @@ async fn one_pile_request_wins_and_only_the_active_player_can_see_and_place_its_
     current += 1;
     assert_eq!(placed, next_snapshot(&mut resumed, current).await);
     assert_eq!(placed["players"][active]["layout"][2][3], taken);
+    assert_eq!(placed["last_move"]["id"], 1);
+    assert_eq!(placed["last_move"]["kind"], "exchange");
+    assert_eq!(placed["last_move"]["source"], "discard");
+    assert_eq!(placed["last_move"]["shown"], taken);
+    assert_eq!(placed["last_move"]["discarded_was_hidden"], true);
+    assert_eq!(placed["last_move"]["discarded"], placed["piles"]["discard_top"]);
     assert_eq!(placed["pending_card"], Value::Null);
     assert_eq!(placed["piles"]["discard_top"].is_number(), true);
     assert_eq!(
@@ -495,6 +502,112 @@ async fn completes_a_two_player_match() {
 #[tokio::test]
 async fn completes_an_eight_player_match_with_a_draw_pile_refill() {
     play_match(8).await;
+}
+
+#[tokio::test]
+async fn only_the_host_can_end_a_game_early() {
+    let server = Server::start().await;
+    let lobby = server.create().await;
+    let guest = server.join(&lobby, "Guest").await.expect(Status::CREATED);
+    let guest = guest["token"].as_str().unwrap();
+    let end = json!({"type":"end_game"});
+    server
+        .command(&lobby, &lobby.host, 1, end.clone())
+        .await
+        .error(Status::CONFLICT, "wrong_phase");
+    server
+        .command(&lobby, &lobby.host, 1, json!({"type":"start"}))
+        .await
+        .expect(Status::OK);
+    for token in [guest, lobby.pile.as_str()] {
+        server
+            .command(&lobby, token, 2, end.clone())
+            .await
+            .error(Status::FORBIDDEN, "wrong_role");
+    }
+
+    let ended = server
+        .command(&lobby, &lobby.host, 2, end.clone())
+        .await
+        .expect(Status::OK);
+    assert_eq!(
+        ended["phase"],
+        json!({"type":"finished", "round":1, "winners":[0, 1], "ended_early":true})
+    );
+    assert_eq!(ended["rounds"], json!([]), "the unfinished round is not scored");
+    server
+        .command(&lobby, &lobby.host, 3, end)
+        .await
+        .error(Status::CONFLICT, "wrong_phase");
+    server
+        .command(&lobby, guest, 3, place("reveal_card", (0, 0)))
+        .await
+        .error(Status::CONFLICT, "wrong_phase");
+    let rematch = server
+        .command(&lobby, &lobby.host, 3, json!({"type":"rematch"}))
+        .await
+        .expect(Status::OK);
+    assert_eq!(rematch["phase"]["type"], "setup");
+}
+
+#[tokio::test]
+async fn the_host_can_reopen_the_lobby_after_the_game_so_new_players_can_join() {
+    let server = Server::start().await;
+    let lobby = server.create().await;
+    let guest = server.join(&lobby, "Guest").await.expect(Status::CREATED);
+    let guest = guest["token"].as_str().unwrap();
+    let back = json!({"type":"back_to_lobby"});
+    server
+        .command(&lobby, &lobby.host, 1, back.clone())
+        .await
+        .error(Status::CONFLICT, "wrong_phase");
+    server
+        .command(&lobby, &lobby.host, 1, json!({"type":"start"}))
+        .await
+        .expect(Status::OK);
+    server
+        .command(&lobby, &lobby.host, 2, back.clone())
+        .await
+        .error(Status::CONFLICT, "wrong_phase");
+    server
+        .join(&lobby, "Late")
+        .await
+        .error(Status::CONFLICT, "lobby_closed");
+    server
+        .command(&lobby, &lobby.host, 2, json!({"type":"end_game"}))
+        .await
+        .expect(Status::OK);
+    for token in [guest, lobby.pile.as_str()] {
+        server
+            .command(&lobby, token, 3, back.clone())
+            .await
+            .error(Status::FORBIDDEN, "wrong_role");
+    }
+
+    let reopened = server
+        .command(&lobby, &lobby.host, 3, back.clone())
+        .await
+        .expect(Status::OK);
+    assert_eq!(reopened["phase"], json!({"type":"lobby"}));
+    assert_eq!(reopened["rounds"], json!([]));
+    assert_eq!(reopened["last_move"], Value::Null);
+    server
+        .command(&lobby, &lobby.host, 4, back)
+        .await
+        .error(Status::CONFLICT, "wrong_phase");
+
+    server.join(&lobby, "Late").await.expect(Status::CREATED);
+    let started = server
+        .command(&lobby, &lobby.host, 5, json!({"type":"start"}))
+        .await
+        .expect(Status::OK);
+    assert_eq!(
+        started["phase"],
+        json!({"type":"setup", "round":1, "waiting_for":[0, 1, 2]})
+    );
+    for player in started["players"].as_array().unwrap() {
+        assert_eq!(player["total"], 0);
+    }
 }
 
 #[tokio::test]
@@ -665,11 +778,11 @@ async fn play_match(player_count: usize) -> FinishedMatch {
             let held = server.snapshot(&lobby, token).await;
             let card = held["pending_card"].clone();
             assert!(card.is_number());
+            // The held card is public, whichever pile it came from.
+            assert_eq!(selected["phase"]["card"], card);
             if source == "discard" {
                 assert_eq!(card, discard_top);
-                assert_eq!(selected["phase"]["taken_card"], card);
             } else {
-                assert_eq!(selected["phase"]["taken_card"], Value::Null);
                 assert_eq!(selected["piles"]["draw_count"], draw_count - 1);
             }
             let bystander = &players[(active + 1) % player_count];
@@ -777,7 +890,7 @@ async fn play_match(player_count: usize) -> FinishedMatch {
                 .collect();
             assert_eq!(
                 snapshot["phase"],
-                json!({"type":"finished", "round":round, "winners":winners})
+                json!({"type":"finished", "round":round, "winners":winners, "ended_early":false})
             );
             break;
         }

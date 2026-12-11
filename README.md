@@ -15,7 +15,7 @@ On the server computer, open `http://localhost:8080`. On other devices connected
 2. On the center device, open the private pairing link from the host's lobby. Keep the center screen where all players can reach it.
 3. When everyone has joined, the host starts the game. Each player turns over two cards on their own screen.
 4. On each turn, choose a pile on the center screen. The active player then swaps the card into their layout, or discards a drawn card and turns over a face-down card.
-5. After each round's scores appear, the host deals the next round. When the game ends, the host can start a rematch with the same players and center device.
+5. After each round's scores appear, the host deals the next round. The host can also end the game early from the footer. When the game ends, the host can start a rematch with the same players and center device, or reopen the lobby so new players can join.
 
 For Home Screen installation on iPhone or iPad, serve the app from an HTTPS address trusted by the devices. Forward both HTTP and WebSocket traffic to the same server when using an HTTPS reverse proxy. In Safari, use **Share → Add to Home Screen** and turn on **Open as Web App** when offered. The game needs a live connection to the server during play. [Apple's iPhone guide](https://support.apple.com/en-tj/guide/iphone/iphea86e5236/ios) · [Apple's iPad guide](https://support.apple.com/en-ke/guide/ipad/ipad8f1f7a29/ipados) · [Browser secure contexts](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)
 
@@ -126,7 +126,9 @@ Commands require the `revision` from the last snapshot. This makes actions condi
 | `{"type":"place_card","row":0,"column":2}` | Active player | `place_card`. Swaps the held card with any card still in the layout. |
 | `{"type":"reject_card","row":0,"column":2}` | Active player | `place_card` with `source: "draw"`. Discards the drawn card and turns over that face-down card. |
 | `{"type":"next_round"}` | Host player | `round_over`. Deals the next round. Totals carry over. |
+| `{"type":"end_game"}` | Host player | Any phase after `start` except `finished`. Ends the game now. Completed rounds count; the current round is not scored. |
 | `{"type":"rematch"}` | Host player | `finished`. Deals a new game with the same room and device sessions. |
+| `{"type":"back_to_lobby"}` | Host player | `finished`. Returns to `lobby` and clears the score pad. New players can join again, and every device keeps its session. |
 
 Rows and columns are zero-based. Rejected actions leave the room unchanged. Game errors have `error` and `message` fields. On `409 stale_revision`, use the latest snapshot before offering the action again. If WebSocket and HTTP responses arrive out of order, keep the snapshot with the highest revision. The event stream can coalesce rapid changes because every message is a full snapshot.
 
@@ -141,9 +143,10 @@ This example shows the active player's snapshot after the center device draws fo
     {"id":0,"name":"Jo","total":24,"layout":[[11,-1,"hidden","hidden"],["hidden","hidden","hidden","hidden"],["hidden","hidden","hidden","hidden"]]},
     {"id":1,"name":"Sam","total":58,"layout":[[5,"hidden","removed","hidden"],["hidden",4,"removed","hidden"],["hidden","hidden","removed","hidden"]]}
   ],
-  "phase": {"type":"place_card","round":2,"active_player_id":0,"final_turns":null,"source":"draw","taken_card":null},
+  "phase": {"type":"place_card","round":2,"active_player_id":0,"final_turns":null,"source":"draw","card":4},
   "pending_card": 4,
   "piles": {"draw_count":112,"discard_top":7},
+  "last_move": {"id":14,"player_id":1,"kind":"exchange","source":"discard","row":0,"column":0,"shown":5,"discarded":11,"discarded_was_hidden":false,"removed_columns":[]},
   "rounds": [{"round":1,"finisher_id":0,"scores":[
     {"player_id":0,"card_total":12,"doubled":true,"score":24,"total":24},
     {"player_id":1,"card_total":58,"doubled":false,"score":58,"total":58}
@@ -160,8 +163,8 @@ This example shows the active player's snapshot after the center device draws fo
 | `lobby` | None |
 | `setup` | `round`, and `waiting_for` with the IDs of players who still need to turn over cards |
 | `choose_pile` | `round`, `active_player_id`, and `final_turns` |
-| `place_card` | The `choose_pile` fields plus `source`. When the source is the discard pile, `taken_card` shows the public card that was taken. |
+| `place_card` | The `choose_pile` fields plus `source` and `card`, the held card. Everyone sees it while the player picks a position. |
 | `round_over` | `round` and `next_player_id`, the finisher who starts the next round |
-| `finished` | `round` and `winners`, the IDs of the players with the lowest total |
+| `finished` | `round`, `winners` (the IDs of the players with the lowest total), and `ended_early`, which is true when the host ended the game before a total reached 100 |
 
-After a player finishes, `final_turns` is `{"finisher_id":0,"remaining":1}`. `remaining` counts the final turns left, including the current one. Before that, it is `null`. A card drawn from the draw pile is visible only in the active player's `pending_card`. `rounds` lists every scored round. `card_total` is the layout's sum after column removal, `score` is the recorded score after any doubling, and `total` is the cumulative score.
+After a player finishes, `final_turns` is `{"finisher_id":0,"remaining":1}`. `remaining` counts the final turns left, including the current one. Before that, it is `null`. The active player's snapshot also repeats the held card in `pending_card`. `last_move` describes the latest completed turn, or is `null` before the first turn of a round. It has an increasing `id`, the `player_id`, `kind` (`exchange` or `reject`), `source`, the `row` and `column`, and `shown`, the card now face up there. It also has `discarded`, the card that went to the discard pile, and `discarded_was_hidden`, which is true when that card was face down until it was discarded. `removed_columns` lists the columns `{"column":2,"card":8}` that the move cleared. Devices use it to animate the turn. `rounds` lists every scored round. `card_total` is the layout's sum after column removal, `score` is the recorded score after any doubling, and `total` is the cumulative score.

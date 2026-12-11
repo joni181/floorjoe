@@ -46,7 +46,9 @@ pub struct Command {
 enum Action {
     Start,
     NextRound,
+    EndGame,
     Rematch,
+    BackToLobby,
     RevealCard { row: usize, column: usize },
     ChoosePile { source: Pile },
     PlaceCard { row: usize, column: usize },
@@ -106,6 +108,7 @@ pub struct Snapshot {
     pending_card: Option<Card>,
     piles: Option<PilesView>,
     rounds: Vec<RoundResult>,
+    last_move: Option<LastMove>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -126,8 +129,8 @@ enum PhaseView {
         active_player_id: usize,
         final_turns: Option<FinalTurns>,
         source: Pile,
-        /// The card taken from the discard pile was face up, so everyone may see it.
-        taken_card: Option<Card>,
+        /// The held card. Everyone at the table sees it while the player picks a position.
+        card: Card,
     },
     RoundOver {
         round: usize,
@@ -136,7 +139,42 @@ enum PhaseView {
     Finished {
         round: usize,
         winners: Vec<usize>,
+        /// The host ended the game before a total reached 100.
+        ended_early: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MoveKind {
+    Exchange,
+    Reject,
+}
+
+/// The most recent completed turn. Everything here is public: discarded cards land face up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct LastMove {
+    /// Counts completed turns in this game, so devices can tell moves apart.
+    id: u64,
+    player_id: usize,
+    kind: MoveKind,
+    source: Pile,
+    row: usize,
+    column: usize,
+    /// The card face up at the position after the move, before any column removal.
+    shown: Card,
+    /// The card this move put on the discard pile: the replaced card, or the rejected draw.
+    discarded: Card,
+    /// The replaced card was face down until it was discarded.
+    discarded_was_hidden: bool,
+    /// Matching columns removed at the end of the move, in the order they were discarded.
+    removed_columns: Vec<RemovedColumn>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct RemovedColumn {
+    column: usize,
+    card: Card,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -221,11 +259,20 @@ impl Room {
             (Action::NextRound, Viewer::Player { is_host: true, .. }) => {
                 self.game_mut()?.next_round()?;
             }
+            (Action::EndGame, Viewer::Player { is_host: true, .. }) => {
+                self.game_mut()?.end_early()?;
+            }
             (Action::Rematch, Viewer::Player { is_host: true, .. }) => {
                 if !self.game_mut()?.finished() {
                     return Err(Rejection::WrongPhase);
                 }
                 self.game = Some(Game::new(self.players.len()));
+            }
+            (Action::BackToLobby, Viewer::Player { is_host: true, .. }) => {
+                if !self.game_mut()?.finished() {
+                    return Err(Rejection::WrongPhase);
+                }
+                self.game = None;
             }
             (Action::RevealCard { row, column }, Viewer::Player { player_id, .. }) => {
                 self.game_mut()?.reveal_setup_card(player_id, row, column)?;
@@ -296,6 +343,7 @@ impl Room {
                 discard_top: game.discard.last().copied(),
             }),
             rounds: game.map_or_else(Vec::new, |game| game.history.clone()),
+            last_move: game.and_then(|game| game.last_move.clone()),
         }
     }
 }
@@ -390,6 +438,9 @@ struct Game {
     step: Step,
     totals: Vec<i32>,
     history: Vec<RoundResult>,
+    moves: u64,
+    last_move: Option<LastMove>,
+    ended_early: bool,
 }
 
 impl Game {
@@ -405,6 +456,9 @@ impl Game {
             step: Step::Over,
             totals: vec![0; player_count],
             history: Vec::new(),
+            moves: 0,
+            last_move: None,
+            ended_early: false,
         };
         game.deal(None);
         game
@@ -435,6 +489,7 @@ impl Game {
         self.starter = starter;
         self.active = starter.unwrap_or(0);
         self.final_turns = None;
+        self.last_move = None;
         self.step = Step::Setup;
     }
 
@@ -448,7 +503,18 @@ impl Game {
     }
 
     fn finished(&self) -> bool {
-        matches!(self.step, Step::Over) && self.totals.iter().any(|&total| total >= GAME_END_TOTAL)
+        matches!(self.step, Step::Over)
+            && (self.ended_early || self.totals.iter().any(|&total| total >= GAME_END_TOTAL))
+    }
+
+    /// End the game now. Completed rounds count; the current round is not scored.
+    fn end_early(&mut self) -> Result<(), Rejection> {
+        if self.finished() {
+            return Err(Rejection::WrongPhase);
+        }
+        self.ended_early = true;
+        self.step = Step::Over;
+        Ok(())
     }
 
     fn held_card(&self) -> Option<(Card, Pile)> {
@@ -479,12 +545,13 @@ impl Game {
                 active_player_id,
                 final_turns,
                 source,
-                taken_card: (source == Pile::Discard).then_some(card),
+                card,
             },
             Step::Over if self.finished() => {
                 let lowest = self.totals.iter().min();
                 PhaseView::Finished {
                     round,
+                    ended_early: self.ended_early,
                     winners: (0..self.player_count())
                         .filter(|&player| Some(&self.totals[player]) == lowest)
                         .collect(),
@@ -583,11 +650,22 @@ impl Game {
 
     /// Replace any card in the layout with the held card, face up.
     fn exchange(&mut self, player: usize, row: usize, column: usize) -> Result<(), Rejection> {
-        let (card, _) = self.holding_for(player)?;
+        let (card, source) = self.holding_for(player)?;
         let cell = self.cell_mut(player, row, column)?;
         let replaced = std::mem::replace(cell, Cell { card, face_up: true });
         self.discard.push(replaced.card);
-        self.end_turn();
+        self.end_turn(LastMove {
+            id: 0,
+            player_id: player,
+            kind: MoveKind::Exchange,
+            source,
+            row,
+            column,
+            shown: card,
+            discarded: replaced.card,
+            discarded_was_hidden: !replaced.face_up,
+            removed_columns: Vec::new(),
+        });
         Ok(())
     }
 
@@ -602,14 +680,30 @@ impl Game {
             return Err(Rejection::OccupiedPosition);
         }
         cell.face_up = true;
+        let shown = cell.card;
         self.discard.push(card);
-        self.end_turn();
+        self.end_turn(LastMove {
+            id: 0,
+            player_id: player,
+            kind: MoveKind::Reject,
+            source,
+            row,
+            column,
+            shown,
+            discarded: card,
+            discarded_was_hidden: false,
+            removed_columns: Vec::new(),
+        });
         Ok(())
     }
 
-    fn end_turn(&mut self) {
+    fn end_turn(&mut self, mut last_move: LastMove) {
         let player = self.active;
-        remove_matching_columns(&mut self.layouts[player], &mut self.discard);
+        last_move.removed_columns =
+            remove_matching_columns(&mut self.layouts[player], &mut self.discard);
+        self.moves += 1;
+        last_move.id = self.moves;
+        self.last_move = Some(last_move);
 
         match &mut self.final_turns {
             Some(final_turns) => final_turns.remaining -= 1,
@@ -699,7 +793,8 @@ fn face_up_sum(layout: &Layout) -> i32 {
 
 /// Discard every column whose three cards are face up and equal.
 /// The triplet lands on top of the discard pile, after any card the turn already discarded.
-fn remove_matching_columns(layout: &mut Layout, discard: &mut Vec<Card>) {
+fn remove_matching_columns(layout: &mut Layout, discard: &mut Vec<Card>) -> Vec<RemovedColumn> {
+    let mut removed = Vec::new();
     for column in 0..COLUMNS {
         let cards: Option<Vec<Card>> = (0..ROWS)
             .map(|row| {
@@ -711,10 +806,15 @@ fn remove_matching_columns(layout: &mut Layout, discard: &mut Vec<Card>) {
         if let Some(cards) = cards
             && cards.windows(2).all(|pair| pair[0] == pair[1])
         {
+            removed.push(RemovedColumn {
+                column,
+                card: cards[0],
+            });
             discard.extend(cards);
             for row in layout.iter_mut() {
                 row[column] = None;
             }
         }
     }
+    removed
 }

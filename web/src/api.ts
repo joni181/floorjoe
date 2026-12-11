@@ -1,3 +1,5 @@
+import { t } from './i18n';
+
 export type Role = 'player' | 'pile';
 export type Viewer = { role: 'player'; player_id: number; is_host: boolean } | { role: 'pile' };
 /** A face-up card value, a face-down card, or a position whose column was removed. */
@@ -8,12 +10,26 @@ export type Source = 'draw' | 'discard';
 export type FinalTurns = { finisher_id: number; remaining: number };
 export type Setup = { type: 'setup'; round: number; waiting_for: number[] };
 export type ChoosePile = { type: 'choose_pile'; round: number; active_player_id: number; final_turns: FinalTurns | null };
-export type PlaceCard = Omit<ChoosePile, 'type'> & { type: 'place_card'; source: Source; taken_card: number | null };
+/** `card` is the held card, which everyone sees while the player picks a position. */
+export type PlaceCard = Omit<ChoosePile, 'type'> & { type: 'place_card'; source: Source; card: number };
 export type RoundOver = { type: 'round_over'; round: number; next_player_id: number };
-export type Finished = { type: 'finished'; round: number; winners: number[] };
+export type Finished = { type: 'finished'; round: number; winners: number[]; ended_early: boolean };
 export type Phase = { type: 'lobby' } | Setup | ChoosePile | PlaceCard | RoundOver | Finished;
 export type RoundScore = { player_id: number; card_total: number; doubled: boolean; score: number; total: number };
 export type RoundResult = { round: number; finisher_id: number; scores: RoundScore[] };
+/** The most recent completed turn. Discarded cards are public. */
+export type LastMove = {
+  id: number;
+  player_id: number;
+  kind: 'exchange' | 'reject';
+  source: Source;
+  row: number;
+  column: number;
+  shown: number;
+  discarded: number;
+  discarded_was_hidden: boolean;
+  removed_columns: { column: number; card: number }[];
+};
 export type Snapshot = {
   room_code: string;
   revision: number;
@@ -23,10 +39,11 @@ export type Snapshot = {
   pending_card: number | null;
   piles: { draw_count: number; discard_top: number | null } | null;
   rounds: RoundResult[];
+  last_move: LastMove | null;
 };
 
 export type Action =
-  | { type: 'start' | 'next_round' | 'rematch' }
+  | { type: 'start' | 'next_round' | 'end_game' | 'rematch' | 'back_to_lobby' }
   | { type: 'choose_pile'; source: Source }
   | { type: 'reveal_card' | 'place_card' | 'reject_card'; row: number; column: number };
 
@@ -60,12 +77,12 @@ async function request<T>(path: string, body?: unknown, token?: string): Promise
     });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
-      throw new RequestError(response.status, error?.error ?? '', error?.message ?? 'The table could not complete that request.');
+      throw new RequestError(response.status, error?.error ?? '', error?.message ?? t.requestFailed);
     }
     return await response.json() as T;
   } catch (error) {
     if (error instanceof RequestError) throw error;
-    throw new RequestError(0, 'unreachable', 'Could not reach the table. Check your connection and try again.');
+    throw new RequestError(0, 'unreachable', t.unreachable);
   } finally {
     clearTimeout(timeout);
   }
