@@ -1,0 +1,10 @@
+**
+!Cargo.toml
+!Cargo.lock
+!Dockerfile
+!src/
+!src/**
+!web/
+!web/**
+web/node_modules/
+web/dist/

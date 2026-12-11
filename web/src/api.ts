@@ -1,0 +1,202 @@
+export type Role = 'player' | 'pile';
+export type Viewer = { role: 'player'; player_id: number; is_host: boolean } | { role: 'pile' };
+export type Player = { id: number; name: string };
+export type Score = { player_id: number; card_total: number; ascending_rows: number; total: number };
+export type PlayPhase = { type: 'choose_pile' | 'place_card'; active_player_id: number; lap: number };
+export type Finished = { type: 'finished'; scores: Score[]; winners: number[] };
+export type Snapshot = {
+  room_code: string;
+  revision: number;
+  you: Viewer;
+  players: Player[];
+  phase: { type: 'lobby' } | PlayPhase | Finished;
+  grid: (number | null)[][] | null;
+  pending_card: number | null;
+  piles: { draw_count: number; discard_top: number | null } | null;
+};
+
+export type Action =
+  | { type: 'start' | 'rematch' }
+  | { type: 'choose_pile'; source: 'draw' | 'discard' }
+  | { type: 'place_card'; row: number; column: number };
+
+export type Session = { room: string; token: string; pileToken?: string };
+export type LinkStatus = 'connecting' | 'live' | 'reconnecting' | 'expired';
+type SessionReply = Viewer & { token: string };
+type CreatedRoom = { room_code: string; player: SessionReply; pile: SessionReply };
+
+export class RequestError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+const roomsPath = '/api/rooms';
+
+async function request<T>(path: string, body?: unknown, token?: string): Promise<T> {
+  const headers = new Headers();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  if (body !== undefined) headers.set('Content-Type', 'application/json');
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 8_000);
+
+  try {
+    const response = await fetch(path, {
+      headers,
+      method: body === undefined ? 'GET' : 'POST',
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => null);
+      throw new RequestError(response.status, error?.error ?? '', error?.message ?? 'The table could not complete that request.');
+    }
+    return await response.json() as T;
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+    throw new RequestError(0, 'unreachable', 'Could not reach the table. Check your connection and try again.');
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function createRoom(name: string): Promise<Session> {
+  const created = await request<CreatedRoom>(roomsPath, { name });
+  return { room: created.room_code, token: created.player.token, pileToken: created.pile.token };
+}
+
+export async function joinRoom(room: string, name: string): Promise<Session> {
+  const player = await request<SessionReply>(`${roomsPath}/${encodeURIComponent(room)}/join`, { name });
+  return { room, token: player.token };
+}
+
+export function getRoom(session: Session): Promise<Snapshot> {
+  return request(`${roomsPath}/${encodeURIComponent(session.room)}`, undefined, session.token);
+}
+
+export function command(session: Session, revision: number, action: Action): Promise<Snapshot> {
+  return request(`${roomsPath}/${encodeURIComponent(session.room)}/commands`, { revision, action }, session.token);
+}
+
+export function validCode(room: string): boolean {
+  return /^[A-Z2-9]{6}$/.test(room);
+}
+
+export function validToken(token: string): boolean {
+  return /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(token);
+}
+
+const storageKey = (role: Role) => `floorjoe:${role}`;
+
+export function loadSession(role: Role): Session | null {
+  for (const kind of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      const data = JSON.parse(window[kind].getItem(storageKey(role)) ?? 'null');
+      if (data && validCode(data.room) && validToken(data.token)) {
+        return { room: data.room, token: data.token, pileToken: validToken(data.pileToken ?? '') ? data.pileToken : undefined };
+      }
+    } catch { /* Storage can be blocked by browser settings. */ }
+  }
+  return null;
+}
+
+export function saveSession(role: Role, session: Session | null): void {
+  for (const kind of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      const storage = window[kind];
+      if (session) storage.setItem(storageKey(role), JSON.stringify(session));
+      else storage.removeItem(storageKey(role));
+    } catch { /* The current tab can still play without storage. */ }
+  }
+}
+
+export function connectRoom(
+  session: Session,
+  onSnapshot: (snapshot: Snapshot) => void,
+  onStatus: (status: LinkStatus) => void,
+): { close: () => void; refresh: () => Promise<void>; retry: () => void } {
+  let closed = false;
+  let socket: WebSocket | null = null;
+  let retryTimer: number | undefined;
+  let connectTimer: number | undefined;
+  let attempts = 0;
+  let expired = false;
+
+  const refresh = async () => {
+    try {
+      const current = await getRoom(session);
+      if (!closed && !expired) onSnapshot(current);
+    } catch (error) {
+      if (!closed && error instanceof RequestError && (error.status === 401 || error.status === 404)) {
+        expired = true;
+        clearTimeout(retryTimer);
+        socket?.close();
+        onStatus('expired');
+      }
+    }
+  };
+
+  const open = () => {
+    if (closed || expired || socket || !navigator.onLine) return;
+    clearTimeout(retryTimer);
+    const url = new URL(`${roomsPath}/${encodeURIComponent(session.room)}/events`, location.href);
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const connection = new WebSocket(url);
+    socket = connection;
+    connectTimer = window.setTimeout(() => connection.close(), 8_000);
+
+    connection.addEventListener('open', () => {
+      if (!closed) connection.send(JSON.stringify({ token: session.token }));
+    });
+    connection.addEventListener('message', (message) => {
+      if (closed || expired) return;
+      const current = JSON.parse(message.data) as Snapshot;
+      clearTimeout(connectTimer);
+      attempts = 0;
+      onStatus('live');
+      onSnapshot(current);
+    });
+    connection.addEventListener('close', () => {
+      socket = null;
+      clearTimeout(connectTimer);
+      if (closed || expired) return;
+      onStatus('reconnecting');
+      retryTimer = window.setTimeout(open, Math.min(750 * (2 ** attempts++), 5_000));
+      void refresh();
+    });
+  };
+
+  const offline = () => {
+    if (closed || expired) return;
+    clearTimeout(retryTimer);
+    socket?.close();
+    onStatus('reconnecting');
+  };
+
+  if (navigator.onLine) {
+    open();
+    void refresh();
+  } else {
+    window.queueMicrotask(offline);
+  }
+  window.addEventListener('online', open);
+  window.addEventListener('offline', offline);
+
+  return {
+    refresh,
+    retry() {
+      if (socket?.readyState === WebSocket.OPEN) void refresh();
+      else if (socket) socket.close();
+      else open();
+    },
+    close() {
+      closed = true;
+      clearTimeout(retryTimer);
+      clearTimeout(connectTimer);
+      window.removeEventListener('online', open);
+      window.removeEventListener('offline', offline);
+      socket?.close();
+    },
+  };
+}
