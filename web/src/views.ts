@@ -8,8 +8,19 @@ export type InviteKind = 'players' | 'center';
 export type Draft = { name: string; room: string; pairing: string };
 /** What tapping a card does after drawing from the draw pile. */
 export type PlaceMode = 'exchange' | 'reject';
-/** The host's end-game confirmation, with the seconds left before it can be confirmed. */
-export type EndDialog = { secondsLeft: number } | null;
+/** A confirmation popup: ending the game or closing the lobby, with the seconds left before it can be confirmed. */
+export type Dialog = { kind: 'end' | 'close'; secondsLeft: number } | null;
+/** The open header dropdown: the language picker or the in-game menu. */
+export type Menu = 'lang' | 'main' | null;
+export type HeaderState = {
+  role: Role | null;
+  /** The room code, shown while players can still join. */
+  room?: string;
+  /** A game is running: the header holds only the menu. */
+  inGame: boolean;
+  menu: Menu;
+  canEnd: boolean;
+};
 
 export function escape(text: string | number): string {
   return String(text).replace(/[&<>"']/g, (character) => ({
@@ -38,20 +49,43 @@ const FLAG_US = `<svg viewBox="0 0 24 13" preserveAspectRatio="none" aria-hidden
 }</svg>`;
 const FLAG_DE = '<svg viewBox="0 0 5 3" preserveAspectRatio="none" aria-hidden="true"><rect width="5" height="1" fill="#000"/><rect y="1" width="5" height="1" fill="#d00"/><rect y="2" width="5" height="1" fill="#ffce00"/></svg>';
 
-function languageSwitch(): string {
-  const option = (code: 'en' | 'de', name: string, flag: string) =>
-    `<button type="button" data-action="lang" data-lang="${code}" aria-pressed="${lang === code}" aria-label="${name}" title="${name}" lang="${code}">${flag}</button>`;
-  return `<div class="lang-switch" role="group" aria-label="${t.language}">${option('en', 'English', FLAG_US)}${option('de', 'Deutsch', FLAG_DE)}</div>`;
+const LANGUAGES = [
+  { code: 'en', name: 'English', flag: FLAG_US },
+  { code: 'de', name: 'Deutsch', flag: FLAG_DE },
+] as const;
+
+/** Shows only the current language; the other one appears when the button is pressed. */
+function languagePicker(open: boolean): string {
+  const current = LANGUAGES.find((option) => option.code === lang)!;
+  return `<div class="dropdown">
+    <button type="button" class="dropdown-toggle lang-toggle" data-action="lang-menu" aria-haspopup="menu" aria-expanded="${open}" aria-label="${t.language}: ${current.name}">${current.flag}<span class="caret" aria-hidden="true"></span></button>
+    ${open ? `<div class="dropdown-scrim" data-action="menu-dismiss"></div><div class="dropdown-panel" role="menu">${LANGUAGES.filter((option) => option.code !== lang).map((option) =>
+      `<button type="button" role="menuitem" data-action="lang" data-lang="${option.code}" lang="${option.code}">${option.flag}<span>${option.name}</span></button>`).join('')}</div>` : ''}
+  </div>`;
 }
 
-export function header(role: Role | null, room: string | undefined, status: LinkStatus): string {
+function gameMenu(open: boolean, canEnd: boolean): string {
+  return `<div class="dropdown">
+    <button type="button" class="dropdown-toggle menu-toggle" data-action="menu" aria-haspopup="menu" aria-expanded="${open}" aria-label="${t.menu}"><span class="burger" aria-hidden="true"><i></i><i></i><i></i></span></button>
+    ${open ? `<div class="dropdown-scrim" data-action="menu-dismiss"></div><div class="dropdown-panel" role="menu">
+      <div role="group" aria-label="${t.language}">${LANGUAGES.map((option) =>
+        `<button type="button" role="menuitemradio" aria-checked="${option.code === lang}" data-action="lang" data-lang="${option.code}" lang="${option.code}">${option.flag}<span>${option.name}</span></button>`).join('')}</div>
+      <hr>
+      ${canEnd ? `<button type="button" role="menuitem" aria-haspopup="dialog" data-action="end-open">${t.endGame}</button>` : ''}
+      <button type="button" role="menuitem" data-action="leave">${t.leaveDevice}</button>
+    </div>` : ''}
+  </div>`;
+}
+
+export function header(state: HeaderState): string {
+  const { role, room, inGame, menu, canEnd } = state;
   return `<div class="top-inner">
     <a class="wordmark" href="/" aria-label="${t.home}"><span class="brand-mark" aria-hidden="true"></span>Floorjoe</a>
     <div class="top-meta">
-      ${room ? `<span class="room-label">${t.room} <b>${escape(room)}</b></span>` : ''}
-      ${room ? `<span class="connection ${status === 'live' ? 'is-live' : ''}"><span class="light" aria-hidden="true"></span>${t.connection[status]}</span>` : ''}
-      ${!room && role ? `<a class="top-link" href="/">${t.switchScreen}</a>` : ''}
-      ${languageSwitch()}
+      ${inGame ? gameMenu(menu === 'main', canEnd) : `
+        ${room ? `<span class="room-label">${t.room} <b>${escape(room)}</b></span>` : ''}
+        ${!room && role ? `<a class="top-link" href="/">${t.switchScreen}</a>` : ''}
+        ${languagePicker(menu === 'lang')}`}
     </div>
   </div>`;
 }
@@ -78,23 +112,14 @@ function cardArt(): string {
   return `<div class="card-art" aria-hidden="true">${card(null, 'art-back')}${card(12, 'art-seven')}${card(-2, 'art-three')}</div>`;
 }
 
-function rules(): string {
-  return `<details class="rules">
-    <summary>${t.howToPlay}</summary>
-    <ol>${t.rules.map((rule) => `<li>${rule}</li>`).join('')}</ol>
-  </details>`;
-}
-
 export function landing(): string {
   return `<div class="entrance landing">
     <div class="entrance-copy">
       <h1>${t.landingTitle}</h1>
-      <p>${t.landingText}</p>
       <div class="role-links">
         <a class="button primary" href="/player">${t.playerScreen}</a>
         <a class="button outline" href="/pile">${t.centerScreen}</a>
       </div>
-      ${rules()}
     </div>
     ${cardArt()}
   </div>`;
@@ -175,8 +200,11 @@ function lobby(snapshot: Snapshot, session: Session, kind: InviteKind, enabled: 
       <p>${center ? t.centerPaired : host ? t.hostInvite : t.waitForHost}</p>
       <h2 class="roster-title">${t.atTable} <span>${snapshot.players.length} / 8</span></h2>
       ${roster(snapshot)}
-      ${host ? `<button class="button primary" data-action="start" ${!enabled || snapshot.players.length < 2 ? 'disabled' : ''}>${t.startGame}</button>
-        ${snapshot.players.length < 2 ? `<p class="muted">${t.needTwo}</p>` : ''}` : ''}
+      <div class="lobby-actions">
+        ${host ? `<button class="button primary" data-action="start" ${!enabled || snapshot.players.length < 2 ? 'disabled' : ''}>${t.startGame}</button>` : ''}
+        <button type="button" class="button outline" ${host ? 'aria-haspopup="dialog" data-action="close-lobby"' : 'data-action="leave-lobby"'}>${host ? t.closeLobby : t.leaveLobby}</button>
+      </div>
+      ${host && snapshot.players.length < 2 ? `<p class="muted">${t.needTwo}</p>` : ''}
     </section>
     ${host ? invites(session, kind) : `<div class="lobby-art">${cardArt()}</div>`}
   </div>`;
@@ -236,7 +264,7 @@ function seats(snapshot: Snapshot, options: { active?: number; finisher?: number
     const held = current && options.held !== undefined
       ? `<span class="held-card ${rankClass(options.held)}" role="img" aria-label="${t.holding(cardValue(options.held))}" title="${t.holding(cardValue(options.held))}">${cardValue(options.held)}</span>`
       : '';
-    return `<li class="seat ${current ? 'current' : ''}" data-player="${player.id}" ${current ? 'aria-current="true"' : ''}>
+    return `<li class="seat ${current ? 'current' : ''} ${player.left ? 'gone' : ''}" data-player="${player.id}" ${current ? 'aria-current="true"' : ''}>
       <div class="seat-head">
         <span class="seat-number">${player.id + 1}</span>
         <b>${escape(player.name)}</b>${player.id === own ? ` <small>${t.you}</small>` : ''}
@@ -244,7 +272,7 @@ function seats(snapshot: Snapshot, options: { active?: number; finisher?: number
         <span class="seat-total">${cardValue(player.total)}<small> ${t.points}</small></span>
       </div>
       ${miniGrid(player)}
-      <div class="seat-meta"><small>${t.layoutMeta(hiddenCount(layout), cardValue(visibleSum(layout)))}</small>${held}</div>
+      <div class="seat-meta"><small>${player.left ? `<b>${t.gone}</b> · ` : ''}${t.layoutMeta(hiddenCount(layout), cardValue(visibleSum(layout)))}</small>${held}</div>
     </li>`;
   }).join('')}</ol>`;
 }
@@ -327,9 +355,8 @@ function playing(snapshot: Snapshot, enabled: boolean, mode: PlaceMode): string 
     const previous = snapshot.rounds.at(-1);
     const starts = previous ? t.startsThisRound(nameOf(snapshot, previous.finisher_id)) : t.highestPairStarts;
     if (me?.layout && mine) {
-      const left = 2 - (12 - hiddenCount(me.layout));
       title = t.revealTwo;
-      text = `${t.tapToReveal(left)} ${starts}`;
+      text = '';
       canUse = (cell) => enabled && cell === 'hidden';
     } else {
       title = center ? t.revealTwoEach : t.cardsRevealed;
@@ -396,7 +423,7 @@ function scorePad(snapshot: Snapshot, winners: number[]): string {
   return `<div class="pad-scroll"><table class="score-pad" aria-label="${t.scorePad}">
     <thead><tr><th scope="col">${t.player}</th>${rounds.map((round) => `<th scope="col">${t.roundShort(round.round)}</th>`).join('')}<th scope="col">${t.total}</th></tr></thead>
     <tbody>${players.map((player) => `<tr class="${winners.includes(player.id) ? 'winner' : ''}" data-player="${player.id}">
-      <th scope="row">${escape(player.name)}</th>
+      <th scope="row">${escape(player.name)}${player.left ? ` <small class="gone">${t.gone}</small>` : ''}</th>
       ${rounds.map((round) => {
         const score = round.scores.find((entry) => entry.player_id === player.id);
         if (!score) return '<td></td>';
@@ -440,12 +467,15 @@ function results(snapshot: Snapshot, phase: RoundOver | Finished, enabled: boole
       text += ` ${t.reached100(listNames(over), over.length)} ${lowest}`;
     }
     // Reopening the lobby lets new players join; it is deliberately quieter than a rematch.
+    const enough = snapshot.players.filter((player) => !player.left).length >= 2;
     button = host
       ? `<div class="result-actions">
-          <button type="button" class="button primary" data-action="rematch" ${enabled ? '' : 'disabled'}>${t.playAgain}</button>
+          <button type="button" class="button primary" data-action="rematch" ${enabled && enough ? '' : 'disabled'}>${t.playAgain}</button>
           <button type="button" class="button outline" data-action="back-to-lobby" ${enabled ? '' : 'disabled'}>${t.backToLobby}</button>
-        </div>`
-      : `<p class="muted">${t.hostCanRestart}</p>`;
+        </div>
+        ${enough ? '' : `<p class="muted">${t.needTwo}</p>`}`
+      : `<p class="muted">${t.hostCanRestart}</p>
+        ${meId !== null ? `<div class="result-actions"><button type="button" class="button outline" data-action="leave-lobby">${t.leaveLobby}</button></div>` : ''}`;
   } else {
     title = t.roundScored(phase.round);
     text += ` ${t.startsRound(nameOf(snapshot, phase.next_player_id), phase.round + 1)}`;
@@ -469,37 +499,32 @@ function results(snapshot: Snapshot, phase: RoundOver | Finished, enabled: boole
   </section>`;
 }
 
-function endDialog(dialog: NonNullable<EndDialog>): string {
+function confirmDialog(dialog: NonNullable<Dialog>): string {
   const waiting = dialog.secondsLeft > 0;
+  const end = dialog.kind === 'end';
+  const label = end ? t.endGame : t.closeLobby;
   // The dialog itself carries a no-op action so that clicks inside it do not reach the backdrop.
-  return `<div class="modal-backdrop" data-action="end-cancel">
-    <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="end-title" aria-describedby="end-text" data-action="modal">
-      <h2 id="end-title">${t.endTitle}</h2>
-      <p id="end-text">${t.endText}</p>
+  return `<div class="modal-backdrop" data-action="dialog-cancel">
+    <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="dialog-title" aria-describedby="dialog-text" data-action="modal">
+      <h2 id="dialog-title">${end ? t.endTitle : t.closeTitle}</h2>
+      <p id="dialog-text">${end ? t.endText : t.closeText}</p>
       <div class="modal-actions">
-        <button type="button" class="button outline small" data-action="end-cancel">${t.keepPlaying}</button>
-        <button type="button" class="button primary small danger" data-action="end-confirm" ${waiting ? 'disabled' : ''}>${waiting ? t.endGameIn(dialog.secondsLeft) : t.endGame}</button>
+        <button type="button" class="button outline small" data-action="dialog-cancel">${end ? t.keepPlaying : t.cancel}</button>
+        <button type="button" class="button primary small danger" data-action="dialog-confirm" ${waiting ? 'disabled' : ''}>${waiting ? `${label} (${dialog.secondsLeft})` : label}</button>
       </div>
     </div>
   </div>`;
 }
 
 export function roomView(
-  snapshot: Snapshot, session: Session, kind: InviteKind, enabled: boolean, mode: PlaceMode, dialog: EndDialog = null,
+  snapshot: Snapshot, session: Session, kind: InviteKind, enabled: boolean, mode: PlaceMode, dialog: Dialog = null,
 ): string {
   const phase = snapshot.phase;
   const contents = phase.type === 'lobby' ? lobby(snapshot, session, kind, enabled)
     : phase.type === 'round_over' || phase.type === 'finished' ? results(snapshot, phase, enabled)
     : playing(snapshot, enabled, mode);
 
-  const host = snapshot.you.role === 'player' && snapshot.you.is_host;
-  const canEnd = host && phase.type !== 'lobby' && phase.type !== 'finished';
-  return `${contents}
-    <footer class="table-footer">
-      ${canEnd ? `<button type="button" class="text-link" aria-haspopup="dialog" data-action="end-open">${t.endGame}</button>` : ''}
-      <button type="button" class="text-link" data-action="leave">${t.leaveDevice}</button>
-    </footer>
-    ${canEnd && dialog ? endDialog(dialog) : ''}`;
+  return `${contents}${dialog ? confirmDialog(dialog) : ''}`;
 }
 
 export function connectionScreen(status: LinkStatus): string {

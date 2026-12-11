@@ -11,11 +11,11 @@ docker run --rm -p 8080:8080 floorjoe-server
 
 On the server computer, open `http://localhost:8080`. On other devices connected to the same network, open the server's LAN address, for example `http://192.168.1.20:8080`. Use the LAN address on the host's device as well so its invite and pairing links work on the other devices.
 
-1. On a player device, create a room. Invite the other players with the room code or player link.
+1. On a player device, create a room. Invite the other players with the room code or player link. Players can leave the lobby before the game starts or once it has ended, and the host can close it for everyone.
 2. On the center device, open the private pairing link from the host's lobby. Keep the center screen where all players can reach it.
 3. When everyone has joined, the host starts the game. Each player turns over two cards on their own screen.
 4. On each turn, choose a pile on the center screen. The active player then swaps the card into their layout, or discards a drawn card and turns over a face-down card.
-5. After each round's scores appear, the host deals the next round. The host can also end the game early from the footer. When the game ends, the host can start a rematch with the same players and center device, or reopen the lobby so new players can join.
+5. After each round's scores appear, the host deals the next round. The host can also end the game early from the menu in the header. When the game ends, the host can start a rematch with the same players and center device, or reopen the lobby so new players can join.
 
 For Home Screen installation on iPhone or iPad, serve the app from an HTTPS address trusted by the devices. Forward both HTTP and WebSocket traffic to the same server when using an HTTPS reverse proxy. In Safari, use **Share → Add to Home Screen** and turn on **Open as Web App** when offered. The game needs a live connection to the server during play. [Apple's iPhone guide](https://support.apple.com/en-tj/guide/iphone/iphea86e5236/ios) · [Apple's iPad guide](https://support.apple.com/en-ke/guide/ipad/ipad8f1f7a29/ipados) · [Browser secure contexts](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)
 
@@ -108,7 +108,9 @@ All room endpoints are under `/api/rooms`. JSON requests use `Content-Type: appl
 | `POST /api/rooms/{code}/join` with `{"name":"Sam"}` | Room code | `201` with a player session. Join while the room is in the lobby. |
 | `GET /api/rooms/{code}` | `Authorization: Bearer <token>` | `200` with the latest snapshot for this session. |
 | `POST /api/rooms/{code}/commands` | `Authorization: Bearer <token>` | `200` with the resulting snapshot for this session. |
-| WebSocket `/api/rooms/{code}/events` | First text message `{"token":"<token>"}` within five seconds | An initial JSON snapshot, followed by updated snapshots. |
+| `POST /api/rooms/{code}/leave` | `Authorization: Bearer <token>` of a player other than the host | `204`. Gives up the seat. In the lobby, later players move up one seat. After the game has finished, the seat stays on the score pad with `left: true` until the host deals a rematch or reopens the lobby. |
+| `DELETE /api/rooms/{code}` | `Authorization: Bearer <token>` of the host | `204`. Closes the room. Every session ends and the room code stops working. |
+| WebSocket `/api/rooms/{code}/events` | First text message `{"token":"<token>"}` within five seconds | An initial JSON snapshot, followed by updated snapshots. The socket closes with code `4000` when its session leaves or the host closes the room. |
 
 A player session has `token`, `role: "player"`, `player_id`, and `is_host`. The pile session has `token` and `role: "pile"`. Save the room code and token on each device to resume that seat after a reload or lost connection. Keep the pile token on the center device after pairing.
 
@@ -154,7 +156,7 @@ This example shows the active player's snapshot after the center device draws fo
 }
 ```
 
-`you` describes the session role without its token. Each layout is public, because nobody knows the values of the face-down cards, including their owner. A cell is a card value, `"hidden"` for a face-down card, or `"removed"` for a discarded column. `total` is the player's cumulative score. In the lobby, layouts and `piles` are `null`.
+`you` describes the session role without its token. Each layout is public, because nobody knows the values of the face-down cards, including their owner. A cell is a card value, `"hidden"` for a face-down card, or `"removed"` for a discarded column. `total` is the player's cumulative score, and `left` marks a player who left after the game finished. In the lobby, layouts and `piles` are `null`.
 
 `phase.type` is one of these:
 

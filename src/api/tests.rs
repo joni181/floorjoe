@@ -40,6 +40,16 @@ impl Server {
         } else {
             Method::GET
         };
+        self.send(method, path, token, body).await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> Reply {
         let mut request = Request::builder()
             .method(method)
             .uri(format!("http://{}{path}", self.addr));
@@ -107,6 +117,16 @@ impl Server {
             Some(json!({"revision":revision, "action":action})),
         )
         .await
+    }
+
+    async fn leave(&self, lobby: &Lobby, token: &str) -> Reply {
+        let path = format!("{}/leave", lobby.path);
+        self.send(Method::POST, &path, Some(token), None).await
+    }
+
+    async fn close(&self, lobby: &Lobby, token: &str) -> Reply {
+        self.send(Method::DELETE, &lobby.path, Some(token), None)
+            .await
     }
 
     async fn connect(&self, lobby: &Lobby, token: &str) -> Socket {
@@ -608,6 +628,183 @@ async fn the_host_can_reopen_the_lobby_after_the_game_so_new_players_can_join() 
     for player in started["players"].as_array().unwrap() {
         assert_eq!(player["total"], 0);
     }
+}
+
+#[tokio::test]
+async fn players_can_leave_the_lobby_and_their_seats_are_renumbered() {
+    let server = Server::start().await;
+    let lobby = server.create().await;
+    let mut tokens = Vec::new();
+    for name in ["Ana", "Ben"] {
+        let session = server.join(&lobby, name).await.expect(Status::CREATED);
+        tokens.push(session["token"].as_str().unwrap().to_owned());
+    }
+    let (ana, ben) = (&tokens[0], &tokens[1]);
+    let mut ben_socket = server.connect(&lobby, ben).await;
+    let mut ana_socket = server.connect(&lobby, ana).await;
+    next_snapshot(&mut ben_socket, 2).await;
+    next_snapshot(&mut ana_socket, 2).await;
+
+    for token in [lobby.host.as_str(), lobby.pile.as_str()] {
+        server
+            .leave(&lobby, token)
+            .await
+            .error(Status::FORBIDDEN, "wrong_role");
+    }
+    server.leave(&lobby, ana).await.expect(Status::NO_CONTENT);
+    server
+        .leave(&lobby, ana)
+        .await
+        .error(Status::UNAUTHORIZED, "unauthorized");
+    let Message::Close(Some(frame)) = next_message(&mut ana_socket).await else {
+        panic!("the leaving player's socket should close");
+    };
+    assert_eq!(u16::from(frame.code), 4000);
+
+    let ben_view = next_snapshot(&mut ben_socket, 3).await;
+    assert_eq!(
+        ben_view["you"],
+        json!({"role":"player", "player_id":1, "is_host":false})
+    );
+    let names: Vec<_> = ben_view["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|player| (player["id"].clone(), player["name"].clone()))
+        .collect();
+    assert_eq!(names, [(json!(0), json!("Host")), (json!(1), json!("Ben"))]);
+
+    server
+        .command(&lobby, &lobby.host, 3, json!({"type":"start"}))
+        .await
+        .expect(Status::OK);
+    server
+        .leave(&lobby, ben)
+        .await
+        .error(Status::CONFLICT, "wrong_phase");
+}
+
+#[tokio::test]
+async fn players_can_leave_after_the_game_and_are_dropped_from_the_next_game() {
+    let server = Server::start().await;
+    let lobby = server.create().await;
+    let mut tokens = Vec::new();
+    for name in ["Ana", "Ben"] {
+        let session = server.join(&lobby, name).await.expect(Status::CREATED);
+        tokens.push(session["token"].as_str().unwrap().to_owned());
+    }
+    let (ana, ben) = (&tokens[0], &tokens[1]);
+    server
+        .command(&lobby, &lobby.host, 2, json!({"type":"start"}))
+        .await
+        .expect(Status::OK);
+    server
+        .leave(&lobby, ana)
+        .await
+        .error(Status::CONFLICT, "wrong_phase");
+    server
+        .command(&lobby, &lobby.host, 3, json!({"type":"end_game"}))
+        .await
+        .expect(Status::OK);
+
+    for token in [lobby.host.as_str(), lobby.pile.as_str()] {
+        server
+            .leave(&lobby, token)
+            .await
+            .error(Status::FORBIDDEN, "wrong_role");
+    }
+    server.leave(&lobby, ana).await.expect(Status::NO_CONTENT);
+    server
+        .request(&lobby.path, Some(ana), None)
+        .await
+        .error(Status::UNAUTHORIZED, "unauthorized");
+    let finished = server.snapshot(&lobby, ben).await;
+    assert_eq!(finished["phase"]["type"], "finished");
+    let left: Vec<_> = finished["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|player| (player["name"].clone(), player["left"].clone()))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            (json!("Host"), json!(false)),
+            (json!("Ana"), json!(true)),
+            (json!("Ben"), json!(false)),
+        ],
+        "the results keep every seat"
+    );
+
+    let rematch = server
+        .command(&lobby, &lobby.host, 5, json!({"type":"rematch"}))
+        .await
+        .expect(Status::OK);
+    assert_eq!(
+        rematch["phase"],
+        json!({"type":"setup", "round":1, "waiting_for":[0, 1]})
+    );
+    let ben_view = server.snapshot(&lobby, ben).await;
+    assert_eq!(
+        ben_view["you"],
+        json!({"role":"player", "player_id":1, "is_host":false})
+    );
+    assert_eq!(ben_view["players"][1]["name"], "Ben");
+
+    server
+        .command(&lobby, &lobby.host, 6, json!({"type":"end_game"}))
+        .await
+        .expect(Status::OK);
+    server.leave(&lobby, ben).await.expect(Status::NO_CONTENT);
+    server
+        .command(&lobby, &lobby.host, 8, json!({"type":"rematch"}))
+        .await
+        .error(Status::CONFLICT, "need_players");
+    let reopened = server
+        .command(&lobby, &lobby.host, 8, json!({"type":"back_to_lobby"}))
+        .await
+        .expect(Status::OK);
+    assert_eq!(reopened["phase"], json!({"type":"lobby"}));
+    assert_eq!(reopened["players"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_host_can_close_the_room_and_every_session_ends() {
+    let server = Server::start().await;
+    let lobby = server.create().await;
+    let guest = server.join(&lobby, "Guest").await.expect(Status::CREATED);
+    let guest = guest["token"].as_str().unwrap();
+    let mut guest_socket = server.connect(&lobby, guest).await;
+    let mut pile_socket = server.connect(&lobby, &lobby.pile).await;
+    next_snapshot(&mut guest_socket, 1).await;
+    next_snapshot(&mut pile_socket, 1).await;
+
+    for token in [guest, lobby.pile.as_str()] {
+        server
+            .close(&lobby, token)
+            .await
+            .error(Status::FORBIDDEN, "wrong_role");
+    }
+    server
+        .close(&lobby, &lobby.host)
+        .await
+        .expect(Status::NO_CONTENT);
+    for socket in [&mut guest_socket, &mut pile_socket] {
+        let Message::Close(Some(frame)) = next_message(socket).await else {
+            panic!("every socket in a closed room should close");
+        };
+        assert_eq!(u16::from(frame.code), 4000);
+    }
+    for token in [lobby.host.as_str(), guest, lobby.pile.as_str()] {
+        server
+            .request(&lobby.path, Some(token), None)
+            .await
+            .error(Status::NOT_FOUND, "room_not_found");
+    }
+    server
+        .join(&lobby, "Late")
+        .await
+        .error(Status::NOT_FOUND, "room_not_found");
 }
 
 #[tokio::test]

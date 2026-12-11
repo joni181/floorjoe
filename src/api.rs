@@ -26,7 +26,8 @@ pub fn router() -> Router {
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .route("/api/rooms", post(create_room))
         .route("/api/rooms/{code}/join", post(join_room))
-        .route("/api/rooms/{code}", get(get_room))
+        .route("/api/rooms/{code}", get(get_room).delete(close_room))
+        .route("/api/rooms/{code}/leave", post(leave_room))
         .route("/api/rooms/{code}/commands", post(command))
         .route("/api/rooms/{code}/events", get(events))
         .layer(DefaultBodyLimit::max(4096))
@@ -93,6 +94,32 @@ async fn get_room(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(snapshot)))
 }
 
+async fn leave_room(
+    State(rooms): State<Rooms>,
+    Path(code): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Rejection> {
+    let token = bearer_token(&headers)?;
+    let room = find_room(&rooms, &code)?;
+    room.lock().expect("room lock poisoned").leave(token)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn close_room(
+    State(rooms): State<Rooms>,
+    Path(code): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Rejection> {
+    let token = bearer_token(&headers)?;
+    let room = find_room(&rooms, &code)?;
+    room.lock().expect("room lock poisoned").close(token)?;
+    rooms
+        .lock()
+        .expect("room registry lock poisoned")
+        .remove(&code.to_ascii_uppercase());
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn command(
     State(rooms): State<Rooms>,
     Path(code): Path<String>,
@@ -119,6 +146,9 @@ async fn events(
         .max_frame_size(1024)
         .on_upgrade(move |socket| subscribe(socket, room)))
 }
+
+/// Close code for a socket whose session no longer exists.
+const SESSION_ENDED: u16 = 4000;
 
 #[derive(Deserialize)]
 struct Subscribe {
@@ -153,7 +183,14 @@ async fn subscribe(mut socket: WebSocket, room: SharedRoom) {
                     drop(changes.borrow_and_update());
                     room.snapshot(token)
                 };
-                let Ok(snapshot) = snapshot else { return };
+                let Ok(snapshot) = snapshot else {
+                    // The session left the room or the host closed it.
+                    let _ = send_message(&mut socket, Message::Close(Some(CloseFrame {
+                        code: SESSION_ENDED,
+                        reason: "session ended".into(),
+                    }))).await;
+                    return;
+                };
                 if send_snapshot(&mut socket, &snapshot).await.is_err() {
                     return;
                 }

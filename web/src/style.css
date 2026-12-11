@@ -36,7 +36,8 @@ button, a, input, summary { touch-action: manipulation; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
 p { margin: .55rem 0 1.15rem; }
 h1, h2 { font-family: var(--heading); line-height: .96; margin: 0; }
-h1 { font-size: clamp(3.1rem, 6.7vw, 6rem); font-weight: 800; letter-spacing: -.025em; overflow-wrap: anywhere; }
+/* Long words wrap with a hyphen where the language allows it, and break anywhere as a last resort. */
+h1 { font-size: clamp(3.1rem, 6.7vw, 6rem); font-weight: 800; letter-spacing: -.025em; overflow-wrap: break-word; hyphens: auto; -webkit-hyphens: auto; hyphenate-limit-chars: 10 4 4; text-wrap: balance; }
 h2 { font-size: 1.7rem; }
 [hidden] { display: none !important; }
 
@@ -77,32 +78,73 @@ h2 { font-size: 1.7rem; }
   border-radius: .15rem;
   transform: rotate(12deg);
 }
-.top-meta { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: .45rem 1rem; text-align: right; }
+.wordmark { flex: none; }
+/* The header is a single line on every screen. */
+.top-meta { display: flex; justify-content: flex-end; align-items: center; gap: .9rem; min-width: 0; white-space: nowrap; }
 .room-label b { letter-spacing: .12em; }
-.connection { display: inline-flex; gap: .4rem; align-items: center; color: var(--quiet); font-size: .83rem; white-space: nowrap; }
-.light { height: .45rem; width: .45rem; flex: none; border: 1px solid var(--quiet); border-radius: 50%; }
-.is-live .light { border-color: var(--accent); background: var(--accent); }
+.top-meta .top-link { overflow: hidden; text-overflow: ellipsis; }
 .top-link, .text-link { text-underline-offset: .2em; }
 .text-link { padding: .5rem 0; background: none; border: 0; color: var(--paper); text-decoration: underline; font-weight: 700; }
 .top-link:hover, .text-link:hover { color: var(--accent); }
 
-/* Flags for switching the language. The current one is lit, the other is dimmed. */
-.lang-switch { display: inline-flex; gap: .15rem; }
-.lang-switch button {
-  display: grid;
-  place-items: center;
-  min-width: 2.25rem;
-  min-height: 2.25rem;
-  padding: 0;
+/* Header dropdowns: the language picker before a game, and the menu during one. */
+.dropdown { position: relative; flex: none; }
+.dropdown-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  padding: 0 .55rem;
+  background: none;
+  border: 2px solid transparent;
+  border-radius: .35rem;
+  transition: background-color .15s, border-color .15s;
+}
+.dropdown-toggle:hover, .dropdown-toggle[aria-expanded="true"] { border-color: var(--rule); background: var(--edge); }
+.dropdown svg { display: block; flex: none; width: 1.6rem; height: 1rem; border-radius: 2px; box-shadow: 0 0 0 1px #0006; }
+.caret { width: .42rem; height: .42rem; border: solid currentColor; border-width: 0 2px 2px 0; transform: translateY(-2px) rotate(45deg); transition: transform .2s var(--spring); }
+[aria-expanded="true"] > .caret { transform: translateY(2px) rotate(225deg); }
+.burger { display: grid; gap: 4px; width: 1.35rem; }
+.burger i { display: block; height: 2px; border-radius: 1px; background: currentColor; transition: transform .22s var(--spring), opacity .15s; }
+[aria-expanded="true"] .burger i:nth-child(1) { transform: translateY(6px) rotate(45deg); }
+[aria-expanded="true"] .burger i:nth-child(2) { opacity: 0; }
+[aria-expanded="true"] .burger i:nth-child(3) { transform: translateY(-6px) rotate(-45deg); }
+/* Catches taps outside an open dropdown, including taps on disabled cards, so they only close it. */
+.dropdown-scrim { position: fixed; inset: 0; z-index: 6; }
+.dropdown-panel {
+  position: absolute;
+  top: calc(100% + .4rem);
+  right: 0;
+  z-index: 7;
+  min-width: 12.5rem;
+  padding: .35rem;
+  border: 2px solid var(--paper);
+  border-radius: .4rem;
+  background: var(--table);
+  box-shadow: .25rem .3rem 0 var(--edge);
+  transform-origin: top right;
+  animation: menu-in .2s var(--spring);
+}
+.dropdown-panel button {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: .45rem .7rem;
   background: none;
   border: 0;
-  border-radius: .3rem;
-  cursor: pointer;
+  border-radius: .25rem;
+  font-weight: 700;
+  text-align: left;
+  white-space: nowrap;
 }
-.lang-switch svg { display: block; width: 1.45rem; height: .9rem; border-radius: 2px; box-shadow: 0 0 0 1px #0006; opacity: .45; filter: saturate(.4); transition: opacity .15s, filter .15s, transform .15s; }
-.lang-switch button:hover svg { opacity: .85; filter: none; }
-.lang-switch [aria-pressed="true"] svg { opacity: 1; filter: none; box-shadow: 0 0 0 2px var(--accent); }
-.lang-switch button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dropdown-panel button:hover, .dropdown-panel button:focus-visible { background: var(--edge); outline: none; }
+.dropdown-panel [aria-checked="true"]::after { content: '✓'; margin-left: auto; padding-left: 1rem; color: var(--accent); }
+.dropdown-panel hr { margin: .35rem .3rem; border: 0; border-top: 1px solid var(--rule); }
+@keyframes menu-in { from { opacity: 0; transform: translateY(-.3rem) scale(.96); } }
 
 #screen {
   max-width: 84rem;
@@ -156,10 +198,6 @@ h2 { font-size: 1.7rem; }
 .button.outline { background: transparent; }
 .button.outline:hover { background: var(--paper); color: var(--ink); }
 .button.small { min-height: 2.75rem; padding: .4rem .8rem; }
-.rules { max-width: 29rem; margin-top: 1.85rem; }
-.rules summary { width: fit-content; cursor: pointer; font-weight: 700; }
-.rules ol { margin: .6rem 0 0; padding-left: 1.4rem; color: var(--quiet); }
-.rules li + li { margin-top: .5rem; }
 
 .card-art { height: clamp(17rem, 43vw, 32rem); position: relative; isolation: isolate; overflow: hidden; }
 .card-art::before {
@@ -202,6 +240,7 @@ input::placeholder { color: #44395fbb; }
 .lobby h1 { font-size: clamp(3rem, 6vw, 5.3rem); }
 .lobby-main > p { max-width: 28rem; }
 .lobby-art .card-art .card { width: min(40%, 11rem); font-size: min(16vw, 11rem); }
+.lobby-actions { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; }
 .roster-title { display: flex; align-items: baseline; gap: .8rem; margin-top: 2rem; }
 .roster-title > span { font: 400 .9rem/1.2 var(--body); color: var(--quiet); }
 .roster { display: flex; flex-wrap: wrap; gap: .45rem .6rem; list-style: none; padding: 0; margin: .8rem 0 1.2rem; }
@@ -227,7 +266,16 @@ input::placeholder { color: #44395fbb; }
 
 /* The turn header keeps one size in every phase so that the table below never shifts. */
 .turn-copy { text-align: center; }
-.turn-copy h1 { font-size: clamp(2.7rem, 7vw, 5.3rem); white-space: nowrap; }
+.turn-copy h1 {
+  --title: clamp(2.7rem, 7vw, 5.3rem);
+  /* A title too wide for the screen is set smaller (see fitTitles); the fixed line height keeps the table in place. */
+  font-size: var(--title);
+  line-height: calc(var(--title) * .96);
+  white-space: nowrap;
+  hyphens: none;
+}
+.turn-copy .who { max-width: none; }
+.hand-copy .who { max-width: 100%; }
 .turn-copy p { min-height: 2.9em; margin: .4rem 0 1rem; }
 .who { display: inline-block; max-width: 62%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
 .lap {
@@ -367,6 +415,8 @@ input::placeholder { color: #44395fbb; }
 .doubled { color: var(--tomato); font-weight: 700; font-size: .8em; }
 .legend { margin: 0 0 1.4rem; font-size: .8rem; }
 /* "Play again" stays the loud choice; going back to the lobby is the quieter one beside it. */
+.seat.gone { opacity: .55; }
+.score-pad .gone { color: var(--quiet); font: 400 .78rem var(--body); }
 .result-actions { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; }
 .results-seats { margin-top: clamp(1.8rem, 4vw, 3rem); }
 .results-seats h2 { font-size: 1.4rem; }
@@ -406,8 +456,9 @@ input::placeholder { color: #44395fbb; }
 }
 .seat { position: relative; min-width: 0; padding: .55rem .6rem .5rem; border: 1px solid var(--rule); border-radius: .3rem; transition: border-color .3s, background-color .3s; }
 .seat.current { border-color: var(--accent); background: #1d2fae; animation: seat-glow 1.8s ease-in-out infinite; }
-.seat-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .35rem; min-width: 0; margin-bottom: .45rem; font-size: .9rem; }
-.seat-head b { min-width: 0; overflow-wrap: anywhere; }
+.seat-head { display: flex; align-items: baseline; gap: .15rem .35rem; min-width: 0; margin-bottom: .45rem; font-size: .9rem; }
+.seat-head b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seat-head :is(small, .tag, .seat-total, .seat-number) { flex: none; }
 .seat-head small { color: var(--quiet); }
 .seat-total { margin-left: auto; font: 800 1.2rem/1 var(--heading); white-space: nowrap; }
 .seat-total small { font: 400 .75rem/1 var(--body); }
@@ -429,8 +480,6 @@ input::placeholder { color: #44395fbb; }
 .seat-meta { display: flex; align-items: center; justify-content: space-between; gap: .4rem; min-height: 2.3rem; margin-top: .3rem; color: var(--quiet); font-size: .78rem; }
 .seat-meta small { font-size: inherit; }
 
-.table-footer { display: flex; flex-wrap: wrap; gap: .1rem 1.1rem; justify-content: center; margin: 1.1rem auto 0; font-size: .9rem; }
-.table-footer a, .table-footer button { color: var(--quiet); }
 
 /* The card the active player holds, shown on their seat. */
 .held-card {
@@ -526,9 +575,8 @@ input::placeholder { color: #44395fbb; }
 
 @media (max-width: 390px) {
   .top-inner { min-height: 3.8rem; }
-  .top-meta { gap: .2rem .6rem; }
+  .top-meta { gap: .5rem; }
   .room-label { font-size: .86rem; }
-  .connection { font-size: .78rem; }
   .invite-details { grid-template-columns: 5.6rem minmax(0, 1fr); gap: .65rem; }
   .button { padding-inline: .85rem; }
 }

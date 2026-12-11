@@ -5,7 +5,8 @@ import '@fontsource/atkinson-hyperlegible/latin-700.css';
 import './style.css';
 import qrcode from 'qrcode-generator';
 import {
-  command, connectRoom, createRoom, getRoom, joinRoom, loadSession, RequestError, saveSession, validCode, validToken,
+  closeRoom, command, connectRoom, createRoom, getRoom, joinRoom, leaveRoom, loadSession, RequestError, saveSession,
+  validCode, validToken,
   type Action, type LinkStatus, type Role, type Session, type Snapshot,
 } from './api';
 import { capture, play as animate } from './effects';
@@ -13,7 +14,7 @@ import { errorMessage, setLang, t, type Lang } from './i18n';
 import { morph } from './morph';
 import {
   connectionScreen, header, landing, pileEntry, playerEntry, roomView,
-  type Draft, type EndDialog, type EntryMode, type InviteKind, type PlaceMode,
+  type Dialog, type Draft, type EntryMode, type InviteKind, type Menu, type PlaceMode,
 } from './views';
 
 const top = document.querySelector<HTMLElement>('#top')!;
@@ -27,10 +28,12 @@ const draft: Draft = { name: '', room: validCode(initialRoom) ? initialRoom : ''
 let mode: EntryMode = draft.room ? 'join' : 'host';
 let inviteKind: InviteKind = 'players';
 let placeMode: PlaceMode = 'exchange';
-/** When the host opened the end-game confirmation, if it is open. */
-let endOpenedAt: number | null = null;
-let endTimer: number | undefined;
-const END_CONFIRM_DELAY = 3_000;
+/** The open confirmation popup and when it opened. */
+let dialog: { kind: NonNullable<Dialog>['kind']; openedAt: number } | null = null;
+let dialogTimer: number | undefined;
+/** The confirm button stays disabled this long so a stray tap cannot end the game or close the lobby. */
+const CONFIRM_DELAY = { end: 3_000, close: 2_000 };
+let menu: Menu = null;
 let session: Session | null = null;
 let snapshot: Snapshot | null = null;
 let connection: ReturnType<typeof connectRoom> | null = null;
@@ -83,13 +86,23 @@ function focusSelector(): string | null {
  */
 function render(previous?: Snapshot | null): void {
   const selection = focusSelector();
-  morph(top, header(role, session?.room, status));
+  const seated = Boolean(session && snapshot && status !== 'expired');
+  const inGame = seated && snapshot!.phase.type !== 'lobby';
+  if (!inGame && menu === 'main') menu = null;
+  if (inGame && menu === 'lang') menu = null;
+  morph(top, header({
+    role,
+    room: inGame ? undefined : session?.room,
+    inGame,
+    menu,
+    canEnd: inGame && isHost() && snapshot!.phase.type !== 'finished',
+  }));
   let html: string;
   if (!role) html = landing();
   else if (!session) html = role === 'player' ? playerEntry(mode, draft, busy) : pileEntry(draft, busy);
   else if (!snapshot || status === 'expired') html = connectionScreen(status);
   // A pending request does not disable the table: `play` ignores taps until it settles.
-  else html = roomView(snapshot, session, inviteKind, status === 'live', placeMode, endDialog());
+  else html = roomView(snapshot, session, inviteKind, status === 'live', placeMode, dialogState());
 
   const before = previous && snapshot ? capture(screen) : null;
   morph(screen, html);
@@ -99,7 +112,32 @@ function render(previous?: Snapshot | null): void {
     screen.querySelector<HTMLElement>(selection)?.focus({ preventScroll: true });
   }
   drawCodes();
+  fitTitles();
   if (before && previous && snapshot) animate(previous, snapshot, before, screen);
+}
+
+/**
+ * Turn titles stay on one line so the table below never moves. A title that is too wide for
+ * the screen is set smaller instead; its line keeps the same height. A name too long even for
+ * the smallest size is shortened with an ellipsis.
+ */
+function fitTitles(): void {
+  const SMALLEST = 0.6;
+  for (const title of screen.querySelectorAll<HTMLElement>('.turn-copy h1')) {
+    const name = title.querySelector<HTMLElement>('.who');
+    title.style.removeProperty('font-size');
+    name?.style.removeProperty('max-width');
+    if (title.scrollWidth <= title.clientWidth) continue;
+    const size = parseFloat(getComputedStyle(title).fontSize);
+    const scale = Math.max(SMALLEST, title.clientWidth / title.scrollWidth * 0.98);
+    title.style.fontSize = `${Math.floor(size * scale * 10) / 10}px`;
+    const excess = title.scrollWidth - title.clientWidth;
+    if (excess > 0 && name) name.style.maxWidth = `${Math.max(0, name.offsetWidth - excess - 2)}px`;
+  }
+}
+
+function isHost(): boolean {
+  return snapshot?.you.role === 'player' && snapshot.you.is_host;
 }
 
 function receive(current: Snapshot): void {
@@ -119,34 +157,39 @@ function receive(current: Snapshot): void {
   if (!sameTurn) placeMode = 'exchange';
   const previous = snapshot;
   snapshot = current;
-  if (phase.type === 'lobby' || phase.type === 'finished') closeEndDialog(false);
+  // A confirmation only makes sense in the phase it was opened in.
+  const stillValid = dialog?.kind === 'end' ? phase.type !== 'lobby' && phase.type !== 'finished' : phase.type === 'lobby';
+  if (dialog && !stillValid) closeDialog(false);
   render(previous);
 }
 
-function endDialog(): EndDialog {
-  if (endOpenedAt === null) return null;
-  return { secondsLeft: Math.max(0, Math.ceil((END_CONFIRM_DELAY - (performance.now() - endOpenedAt)) / 1_000)) };
+function dialogState(): Dialog {
+  if (!dialog) return null;
+  const left = CONFIRM_DELAY[dialog.kind] - (performance.now() - dialog.openedAt);
+  return { kind: dialog.kind, secondsLeft: Math.max(0, Math.ceil(left / 1_000)) };
 }
 
-/** The confirm button stays disabled for a few seconds so a stray tap cannot end the game. */
-function openEndDialog(): void {
-  endOpenedAt = performance.now();
-  clearInterval(endTimer);
-  endTimer = window.setInterval(() => {
+function openDialog(kind: NonNullable<Dialog>['kind']): void {
+  menu = null;
+  dialog = { kind, openedAt: performance.now() };
+  clearInterval(dialogTimer);
+  dialogTimer = window.setInterval(() => {
     render();
-    if (!endDialog()?.secondsLeft) clearInterval(endTimer);
+    if (!dialogState()?.secondsLeft) clearInterval(dialogTimer);
   }, 200);
   render();
-  screen.querySelector<HTMLElement>('.modal [data-action="end-cancel"]')?.focus();
+  screen.querySelector<HTMLElement>('.modal [data-action="dialog-cancel"]')?.focus();
 }
 
-function closeEndDialog(rerender = true): void {
-  if (endOpenedAt === null) return;
-  endOpenedAt = null;
-  clearInterval(endTimer);
+function closeDialog(rerender = true): void {
+  if (!dialog) return;
+  const { kind } = dialog;
+  dialog = null;
+  clearInterval(dialogTimer);
   if (!rerender) return;
   render();
-  screen.querySelector<HTMLElement>('[data-action="end-open"]')?.focus();
+  const opener = kind === 'end' ? top.querySelector<HTMLElement>('[data-action="menu"]') : screen.querySelector<HTMLElement>('[data-action="close-lobby"]');
+  opener?.focus();
 }
 
 /** Tapping a card reveals it during setup, or plays the held card on it during a turn. */
@@ -169,6 +212,11 @@ function attach(newSession: Session): void {
   render();
   connection = connectRoom(newSession, receive, (updated) => {
     if (status === updated) return;
+    if (updated === 'closed') {
+      clearSeat();
+      showNotice(t.tableClosed, true);
+      return;
+    }
     status = updated;
     if (updated === 'reconnecting') showNotice(t.reconnectingNotice, true);
     else showNotice();
@@ -184,6 +232,9 @@ function clearSeat(): void {
   snapshot = null;
   status = 'connecting';
   draft.pairing = '';
+  menu = null;
+  dialog = null;
+  clearInterval(dialogTimer);
   history.replaceState(null, '', location.pathname);
   showNotice();
   render();
@@ -277,6 +328,46 @@ async function play(action: Action): Promise<void> {
   }
 }
 
+/** Leave the lobby. Players give up their seat; the center screen simply unpairs. */
+async function leaveTable(): Promise<void> {
+  if (!session || busy) return;
+  if (role === 'player') {
+    busy = true;
+    try {
+      await leaveRoom(session);
+    } catch (error) {
+      // A seat that is already gone has nothing left to give up.
+      if (!(error instanceof RequestError && (error.status === 401 || error.status === 404))) {
+        showNotice(errorMessage(error, t.couldNotJoin), true);
+        return;
+      }
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+  clearSeat();
+  showNotice(t.leftTable);
+}
+
+async function closeTable(): Promise<void> {
+  if (!session || busy) return;
+  busy = true;
+  try {
+    await closeRoom(session);
+  } catch (error) {
+    if (!(error instanceof RequestError && error.status === 404)) {
+      showNotice(errorMessage(error, t.moveFailed), true);
+      return;
+    }
+  } finally {
+    busy = false;
+    render();
+  }
+  clearSeat();
+  showNotice(t.tableClosed);
+}
+
 async function copyLink(): Promise<void> {
   const field = screen.querySelector<HTMLInputElement>('.link-field input');
   if (!field) return;
@@ -294,12 +385,37 @@ async function copyLink(): Promise<void> {
   showNotice(copied ? t.linkCopied : t.linkSelected);
 }
 
-screen.addEventListener('click', (event) => {
+// One handler serves the header and the screen, so menu items can open dialogs on the screen.
+document.addEventListener('click', (event) => {
   if (!(event.target instanceof Element)) return;
+  // A tap outside an open dropdown only closes it.
+  if (menu && (!event.target.closest('.dropdown') || event.target.closest('[data-action="menu-dismiss"]'))) {
+    menu = null;
+    render();
+    return;
+  }
   const target = event.target.closest<HTMLElement>('[data-action]');
   if (!target) return;
   const { action, row, column } = target.dataset;
   switch (action) {
+    case 'menu': case 'lang-menu': {
+      const which = action === 'menu' ? 'main' : 'lang';
+      menu = menu === which ? null : which;
+      render();
+      if (menu) top.querySelector<HTMLElement>('.dropdown-panel button')?.focus({ preventScroll: true });
+      return;
+    }
+    case 'lang': {
+      const next = target.dataset.lang;
+      if (next !== 'en' && next !== 'de') return;
+      setLang(next as Lang);
+      menu = null;
+      // A notice stays in the language it was shown in, so only the connection warning is kept.
+      showNotice(status === 'reconnecting' ? t.reconnectingNotice : '', true);
+      render();
+      top.querySelector<HTMLElement>('.dropdown-toggle')?.focus({ preventScroll: true });
+      return;
+    }
     case 'mode-host': case 'mode-join':
       if (busy) return;
       mode = action === 'mode-host' ? 'host' : 'join';
@@ -313,17 +429,23 @@ screen.addEventListener('click', (event) => {
     case 'retry': return connection?.retry();
     case 'forget': return clearSeat();
     case 'leave':
+      menu = null;
+      render();
       if (!snapshot || window.confirm(t.leaveConfirm)) clearSeat();
       return;
+    case 'leave-lobby': return void leaveTable();
+    case 'close-lobby': return openDialog('close');
     case 'start': case 'rematch': return void play({ type: action });
     case 'next-round': return void play({ type: 'next_round' });
     case 'back-to-lobby': return void play({ type: 'back_to_lobby' });
-    case 'end-open': return openEndDialog();
-    case 'end-cancel': return closeEndDialog();
-    case 'end-confirm':
-      if (endDialog()?.secondsLeft !== 0) return;
-      closeEndDialog(false);
-      return void play({ type: 'end_game' });
+    case 'end-open': return openDialog('end');
+    case 'dialog-cancel': return closeDialog();
+    case 'dialog-confirm': {
+      if (!dialog || dialogState()?.secondsLeft !== 0) return;
+      const { kind } = dialog;
+      closeDialog(false);
+      return void (kind === 'end' ? play({ type: 'end_game' }) : closeTable());
+    }
     case 'draw': case 'discard': return void play({ type: 'choose_pile', source: action });
     case 'mode-exchange': case 'mode-reject':
       placeMode = action === 'mode-reject' ? 'reject' : 'exchange';
@@ -335,22 +457,16 @@ screen.addEventListener('click', (event) => {
   }
 });
 
-// The language switch lives in the header, outside the screen.
-top.addEventListener('click', (event) => {
-  if (!(event.target instanceof Element)) return;
-  const target = event.target.closest<HTMLElement>('[data-action="lang"]');
-  const next = target?.dataset.lang;
-  if (next !== 'en' && next !== 'de') return;
-  setLang(next as Lang);
-  // A notice stays in the language it was shown in, so only the connection warning is kept.
-  showNotice(status === 'reconnecting' ? t.reconnectingNotice : '', true);
-  render();
-  top.querySelector<HTMLElement>(`[data-lang="${next}"]`)?.focus({ preventScroll: true });
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  if (menu) {
+    menu = null;
+    render();
+    top.querySelector<HTMLElement>('.dropdown-toggle')?.focus();
+  } else if (dialog) closeDialog();
 });
 
-document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && endOpenedAt !== null) closeEndDialog();
-});
+window.addEventListener('resize', fitTitles);
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') connection?.retry();

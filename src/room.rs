@@ -79,6 +79,9 @@ pub struct Session {
 struct Player {
     name: String,
     token: Uuid,
+    /// The player left after the game ended. Their seat stays on the score pad until the host
+    /// deals a rematch or reopens the lobby.
+    left: bool,
 }
 
 #[derive(Serialize)]
@@ -87,6 +90,7 @@ struct PlayerView {
     name: String,
     total: i32,
     layout: Option<LayoutView>,
+    left: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -196,6 +200,8 @@ pub struct Room {
     pile_token: Uuid,
     game: Option<Game>,
     revision: watch::Sender<u64>,
+    /// The host closed the room. Every session ends.
+    closed: bool,
 }
 
 impl Room {
@@ -214,6 +220,7 @@ impl Room {
             pile_token,
             game: None,
             revision,
+            closed: false,
         };
         Ok((room, host_session, pile_session))
     }
@@ -230,6 +237,42 @@ impl Room {
         self.players.push(player);
         self.advance_revision();
         Ok(session)
+    }
+
+    /// A player other than the host gives up their seat in the lobby or after the game ended.
+    pub fn leave(&mut self, token: Uuid) -> Result<(), Rejection> {
+        let Viewer::Player {
+            player_id,
+            is_host: false,
+        } = self.viewer(token)?
+        else {
+            return Err(Rejection::WrongRole);
+        };
+        match &self.game {
+            None => {
+                self.players.remove(player_id);
+            }
+            // The finished game still refers to every seat, so the seat is only marked.
+            Some(game) if game.finished() => self.players[player_id].left = true,
+            Some(_) => return Err(Rejection::WrongPhase),
+        }
+        self.advance_revision();
+        Ok(())
+    }
+
+    /// Removes players who left the finished game before the next game or lobby.
+    fn drop_departed_players(&mut self) {
+        self.players.retain(|player| !player.left);
+    }
+
+    /// The host closes the room, which ends every session in it.
+    pub fn close(&mut self, token: Uuid) -> Result<(), Rejection> {
+        let Viewer::Player { is_host: true, .. } = self.viewer(token)? else {
+            return Err(Rejection::WrongRole);
+        };
+        self.closed = true;
+        self.advance_revision();
+        Ok(())
     }
 
     pub fn snapshot(&self, token: Uuid) -> Result<Snapshot, Rejection> {
@@ -266,12 +309,17 @@ impl Room {
                 if !self.game_mut()?.finished() {
                     return Err(Rejection::WrongPhase);
                 }
+                if self.players.iter().filter(|player| !player.left).count() < 2 {
+                    return Err(Rejection::NeedPlayers);
+                }
+                self.drop_departed_players();
                 self.game = Some(Game::new(self.players.len()));
             }
             (Action::BackToLobby, Viewer::Player { is_host: true, .. }) => {
                 if !self.game_mut()?.finished() {
                     return Err(Rejection::WrongPhase);
                 }
+                self.drop_departed_players();
                 self.game = None;
             }
             (Action::RevealCard { row, column }, Viewer::Player { player_id, .. }) => {
@@ -302,12 +350,15 @@ impl Room {
     }
 
     fn viewer(&self, token: Uuid) -> Result<Viewer, Rejection> {
+        if self.closed {
+            return Err(Rejection::RoomNotFound);
+        }
         if token == self.pile_token {
             return Ok(Viewer::Pile);
         }
         self.players
             .iter()
-            .position(|player| player.token == token)
+            .position(|player| player.token == token && !player.left)
             .map(Viewer::player)
             .ok_or(Rejection::Unauthorized)
     }
@@ -323,6 +374,7 @@ impl Room {
                 name: player.name.clone(),
                 total: game.map_or(0, |game| game.totals[id]),
                 layout: game.map(|game| game.layout_view(id)),
+                left: player.left,
             })
             .collect();
         let pending_card = match (game, viewer) {
@@ -366,6 +418,7 @@ impl Player {
         Ok(Self {
             name: name.into(),
             token: Uuid::new_v4(),
+            left: false,
         })
     }
 

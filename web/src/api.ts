@@ -5,7 +5,8 @@ export type Viewer = { role: 'player'; player_id: number; is_host: boolean } | {
 /** A face-up card value, a face-down card, or a position whose column was removed. */
 export type CellView = number | 'hidden' | 'removed';
 export type Layout = CellView[][];
-export type Player = { id: number; name: string; total: number; layout: Layout | null };
+/** `left`: the player left after the game ended; the seat goes away with the next game or lobby. */
+export type Player = { id: number; name: string; total: number; layout: Layout | null; left: boolean };
 export type Source = 'draw' | 'discard';
 export type FinalTurns = { finisher_id: number; remaining: number };
 export type Setup = { type: 'setup'; round: number; waiting_for: number[] };
@@ -48,7 +49,8 @@ export type Action =
   | { type: 'reveal_card' | 'place_card' | 'reject_card'; row: number; column: number };
 
 export type Session = { room: string; token: string; pileToken?: string };
-export type LinkStatus = 'connecting' | 'live' | 'reconnecting' | 'expired';
+/** `expired`: this device's seat is gone. `closed`: the room is gone, usually because the host closed it. */
+export type LinkStatus = 'connecting' | 'live' | 'reconnecting' | 'expired' | 'closed';
 type SessionReply = Viewer & { token: string };
 type CreatedRoom = { room_code: string; player: SessionReply; pile: SessionReply };
 
@@ -60,7 +62,10 @@ export class RequestError extends Error {
 
 const roomsPath = '/api/rooms';
 
-async function request<T>(path: string, body?: unknown, token?: string): Promise<T> {
+/** The server closes a socket with this code when its session leaves or the room closes. */
+const SESSION_ENDED = 4000;
+
+async function request<T>(path: string, body?: unknown, token?: string, method = body === undefined ? 'GET' : 'POST'): Promise<T> {
   const headers = new Headers();
   if (token) headers.set('Authorization', `Bearer ${token}`);
   if (body !== undefined) headers.set('Content-Type', 'application/json');
@@ -70,7 +75,7 @@ async function request<T>(path: string, body?: unknown, token?: string): Promise
   try {
     const response = await fetch(path, {
       headers,
-      method: body === undefined ? 'GET' : 'POST',
+      method,
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: 'no-store',
       signal: controller.signal,
@@ -79,7 +84,7 @@ async function request<T>(path: string, body?: unknown, token?: string): Promise
       const error = await response.json().catch(() => null);
       throw new RequestError(response.status, error?.error ?? '', error?.message ?? t.requestFailed);
     }
-    return await response.json() as T;
+    return response.status === 204 ? undefined as T : await response.json() as T;
   } catch (error) {
     if (error instanceof RequestError) throw error;
     throw new RequestError(0, 'unreachable', t.unreachable);
@@ -104,6 +109,16 @@ export function getRoom(session: Session): Promise<Snapshot> {
 
 export function command(session: Session, revision: number, action: Action): Promise<Snapshot> {
   return request(`${roomsPath}/${encodeURIComponent(session.room)}/commands`, { revision, action }, session.token);
+}
+
+/** A player other than the host gives up their seat in the lobby. */
+export function leaveRoom(session: Session): Promise<void> {
+  return request(`${roomsPath}/${encodeURIComponent(session.room)}/leave`, undefined, session.token, 'POST');
+}
+
+/** The host closes the room for everyone. */
+export function closeRoom(session: Session): Promise<void> {
+  return request(`${roomsPath}/${encodeURIComponent(session.room)}`, undefined, session.token, 'DELETE');
 }
 
 export function validCode(room: string): boolean {
@@ -159,7 +174,7 @@ export function connectRoom(
         expired = true;
         clearTimeout(retryTimer);
         socket?.close();
-        onStatus('expired');
+        onStatus(error.status === 404 ? 'closed' : 'expired');
       }
     }
   };
@@ -184,10 +199,15 @@ export function connectRoom(
       onStatus('live');
       onSnapshot(current);
     });
-    connection.addEventListener('close', () => {
+    connection.addEventListener('close', (event) => {
       socket = null;
       clearTimeout(connectTimer);
       if (closed || expired) return;
+      // The seat or the room is gone: find out which without reporting a lost connection.
+      if (event.code === SESSION_ENDED) {
+        void refresh().then(() => open());
+        return;
+      }
       onStatus('reconnecting');
       retryTimer = window.setTimeout(open, Math.min(750 * (2 ** attempts++), 5_000));
       void refresh();

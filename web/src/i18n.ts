@@ -1,22 +1,17 @@
-import type { LinkStatus } from './api';
-
 /**
  * Every piece of text the game shows. Names passed to these functions are already escaped,
  * and card values are already formatted with `cardValue`.
  */
 type Strings = {
   // Header
-  connection: Record<LinkStatus, string>;
   home: string;
+  menu: string;
   room: string;
   switchScreen: string;
   language: string;
 
   // Landing and entry screens
-  howToPlay: string;
-  rules: string[];
   landingTitle: string;
-  landingText: string;
   playerScreen: string;
   centerScreen: string;
   entryTitle: string;
@@ -57,6 +52,13 @@ type Strings = {
   atTable: string;
   startGame: string;
   needTwo: string;
+  closeLobby: string;
+  leaveLobby: string;
+  closeTitle: string;
+  closeText: string;
+  cancel: string;
+  tableClosed: string;
+  leftTable: string;
 
   // Layouts and seats
   playerN: (number: number) => string;
@@ -68,6 +70,7 @@ type Strings = {
   layoutOf: (name: string, cards: string) => string;
   holding: (card: string) => string;
   out: string;
+  gone: string;
   points: string;
   layoutMeta: (hidden: number, showing: string) => string;
   pointsSoFar: (total: string) => string;
@@ -101,7 +104,6 @@ type Strings = {
   startsThisRound: (name: string) => string;
   highestPairStarts: string;
   revealTwo: string;
-  tapToReveal: (left: number) => string;
   revealTwoEach: string;
   cardsRevealed: string;
   waitingFor: (names: string) => string;
@@ -150,7 +152,6 @@ type Strings = {
 
   // Footer and end-game dialog
   endGame: string;
-  endGameIn: (seconds: number) => string;
   endTitle: string;
   endText: string;
   keepPlaying: string;
@@ -185,22 +186,13 @@ type Strings = {
 };
 
 const en: Strings = {
-  connection: { connecting: 'Connecting', live: 'Connected', reconnecting: 'Reconnecting', expired: 'Seat expired' },
   home: 'Floorjoe home',
+  menu: 'Menu',
   room: 'Room',
   switchScreen: 'Switch screen',
   language: 'Language',
 
-  howToPlay: 'How to play',
-  rules: [
-    'Put the center screen in the middle. Each player opens their own seat and gets twelve face-down cards in four columns of three. Turn over any two to begin.',
-    'On your turn, choose a pile on the center screen. Swap a discard into your layout. Swap a drawn card into your layout, or discard it and turn over one of your face-down cards.',
-    'Three equal face-up cards in a column are removed, even when they are low.',
-    'Turning over your last card ends the round. Everyone else plays one more turn. If your score is positive and another player has the same or less, your round score is doubled.',
-    'Once someone reaches 100 points, the lowest total wins.',
-  ],
   landingTitle: 'Take a seat.',
-  landingText: 'One layout per player. Two piles in the middle. Lowest total wins.',
   playerScreen: 'Player screen',
   centerScreen: 'Center screen',
   entryTitle: 'Your seat.',
@@ -240,6 +232,13 @@ const en: Strings = {
   atTable: 'At the table',
   startGame: 'Start game',
   needTwo: 'At least two players are needed.',
+  closeLobby: 'Close lobby',
+  leaveLobby: 'Leave lobby',
+  closeTitle: 'Close the lobby?',
+  closeText: 'Everyone goes back to the start screen and the room code stops working.',
+  cancel: 'Cancel',
+  tableClosed: 'The host closed the table.',
+  leftTable: 'You left the table.',
 
   playerN: (number) => `Player ${number}`,
   and: 'and',
@@ -250,6 +249,7 @@ const en: Strings = {
   layoutOf: (name, cards) => `${name}’s layout: ${cards}`,
   holding: (card) => `Holding ${card}`,
   out: 'Out',
+  gone: 'Left',
   points: 'pts',
   layoutMeta: (hidden, showing) => `${hidden} hidden · showing ${showing}`,
   pointsSoFar: (total) => `${total} points so far`,
@@ -282,9 +282,6 @@ const en: Strings = {
   startsThisRound: (name) => `${name} starts this round.`,
   highestPairStarts: 'The highest pair starts.',
   revealTwo: 'Reveal two cards.',
-  tapToReveal: (left) => left === 1
-    ? 'Tap one more face-down card to turn it over.'
-    : 'Tap two face-down cards to turn them over.',
   revealTwoEach: 'Reveal two cards each.',
   cardsRevealed: 'Cards revealed.',
   waitingFor: (names) => `Waiting for ${names}.`,
@@ -331,7 +328,6 @@ const en: Strings = {
   finalLayouts: 'Final layouts',
 
   endGame: 'End game',
-  endGameIn: (seconds) => `End game (${seconds})`,
   endTitle: 'End the game now?',
   endText: 'Scores from completed rounds stand and the lowest total wins. The current round is not scored.',
   keepPlaying: 'Keep playing',
@@ -380,22 +376,13 @@ const en: Strings = {
 };
 
 const de: Strings = {
-  connection: { connecting: 'Verbinde', live: 'Verbunden', reconnecting: 'Verbinde neu', expired: 'Platz abgelaufen' },
   home: 'Floorjoe Startseite',
+  menu: 'Menü',
   room: 'Raum',
   switchScreen: 'Bildschirm wechseln',
   language: 'Sprache',
 
-  howToPlay: 'So wird gespielt',
-  rules: [
-    'Stell den Tischbildschirm in die Mitte. Alle öffnen ihren eigenen Platz und bekommen zwölf verdeckte Karten in vier Spalten zu je drei. Zu Beginn deckt jeder zwei beliebige davon auf.',
-    'Wähle in deinem Zug einen Stapel auf dem Tischbildschirm. Eine Karte vom Ablagestapel tauschst du in deine Auslage. Eine gezogene Karte tauschst du ein, oder du legst sie ab und deckst eine deiner verdeckten Karten auf.',
-    'Drei gleiche offene Karten in einer Spalte werden entfernt, auch wenn sie niedrig sind.',
-    'Wer die letzte Karte aufdeckt, beendet die Runde. Alle anderen spielen noch einen Zug. Ist deine Punktzahl positiv und hat jemand anderes gleich viel oder weniger, zählt deine Runde doppelt.',
-    'Sobald jemand 100 Punkte erreicht, gewinnt die niedrigste Gesamtpunktzahl.',
-  ],
   landingTitle: 'Nimm Platz.',
-  landingText: 'Eine Auslage pro Person. Zwei Stapel in der Mitte. Die niedrigste Punktzahl gewinnt.',
   playerScreen: 'Spielerbildschirm',
   centerScreen: 'Tischbildschirm',
   entryTitle: 'Dein Platz.',
@@ -435,6 +422,13 @@ const de: Strings = {
   atTable: 'Am Tisch',
   startGame: 'Spiel starten',
   needTwo: 'Es werden mindestens zwei Spieler gebraucht.',
+  closeLobby: 'Lobby schließen',
+  leaveLobby: 'Lobby verlassen',
+  closeTitle: 'Lobby schließen?',
+  closeText: 'Alle kehren zum Startbildschirm zurück und der Raumcode wird ungültig.',
+  cancel: 'Abbrechen',
+  tableClosed: 'Der Host hat den Tisch geschlossen.',
+  leftTable: 'Du hast den Tisch verlassen.',
 
   playerN: (number) => `Spieler ${number}`,
   and: 'und',
@@ -445,6 +439,7 @@ const de: Strings = {
   layoutOf: (name, cards) => `Auslage von ${name}: ${cards}`,
   holding: (card) => `Hält ${card}`,
   out: 'Raus',
+  gone: 'Gegangen',
   points: 'Pkt.',
   layoutMeta: (hidden, showing) => `${hidden} verdeckt · offen ${showing}`,
   pointsSoFar: (total) => `Bisher ${total} Punkte`,
@@ -477,9 +472,6 @@ const de: Strings = {
   startsThisRound: (name) => `${name} beginnt diese Runde.`,
   highestPairStarts: 'Das höchste Paar beginnt.',
   revealTwo: 'Deck zwei Karten auf.',
-  tapToReveal: (left) => left === 1
-    ? 'Tippe noch eine verdeckte Karte an, um sie aufzudecken.'
-    : 'Tippe zwei verdeckte Karten an, um sie aufzudecken.',
   revealTwoEach: 'Alle decken zwei Karten auf.',
   cardsRevealed: 'Karten aufgedeckt.',
   waitingFor: (names) => `Warte auf ${names}.`,
@@ -526,7 +518,6 @@ const de: Strings = {
   finalLayouts: 'Letzte Auslagen',
 
   endGame: 'Spiel beenden',
-  endGameIn: (seconds) => `Spiel beenden (${seconds})`,
   endTitle: 'Spiel jetzt beenden?',
   endText: 'Die Punkte aus abgeschlossenen Runden zählen, die niedrigste Gesamtpunktzahl gewinnt. Die laufende Runde wird nicht gewertet.',
   keepPlaying: 'Weiterspielen',
