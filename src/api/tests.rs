@@ -264,6 +264,54 @@ async fn room_credentials_cannot_read_or_subscribe_to_another_room() {
     assert_eq!(u16::from(frame.code), 1008);
 }
 
+
+/// Read snapshots until one reaches `revision`, since the event stream may coalesce updates.
+async fn wait_for(socket: &mut Socket, revision: u64) -> Value {
+    loop {
+        let Message::Text(text) = next_message(socket).await else {
+            panic!("expected a WebSocket snapshot");
+        };
+        let snapshot: Value = serde_json::from_str(text.as_str()).unwrap();
+        let current = snapshot["revision"].as_u64().unwrap();
+        assert!(current <= revision, "skipped past revision {revision}");
+        if current == revision {
+            return snapshot;
+        }
+    }
+}
+
+fn revision(snapshot: &Value) -> u64 {
+    snapshot["revision"].as_u64().unwrap()
+}
+
+fn cells(layout: &Value) -> Vec<&Value> {
+    layout
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .collect()
+}
+
+fn count_cells(layout: &Value, kind: &str) -> usize {
+    cells(layout).iter().filter(|cell| **cell == kind).count()
+}
+
+fn visible_cards(layout: &Value) -> Vec<i64> {
+    cells(layout).iter().filter_map(|cell| cell.as_i64()).collect()
+}
+
+/// The first position in reading order whose cell satisfies `wanted`.
+fn first_cell(layout: &Value, wanted: impl Fn(&Value) -> bool) -> Option<(usize, usize)> {
+    (0..3)
+        .flat_map(|row| (0..4).map(move |column| (row, column)))
+        .find(|&(row, column)| wanted(&layout[row][column]))
+}
+
+fn place(action: &str, (row, column): (usize, usize)) -> Value {
+    json!({"type": action, "row": row, "column": column})
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_pile_request_wins_and_only_the_active_player_can_see_and_place_its_card() {
     let server = Server::start().await;
@@ -275,8 +323,8 @@ async fn one_pile_request_wins_and_only_the_active_player_can_see_and_place_its_
         next_snapshot(&mut host_socket, 1).await["players"][1]["name"],
         "Guest"
     );
-    let guest = guest["token"].as_str().unwrap();
-    let mut guest_socket = server.connect(&lobby, guest).await;
+    let guest = guest["token"].as_str().unwrap().to_string();
+    let mut guest_socket = server.connect(&lobby, &guest).await;
     let mut pile_socket = server.connect(&lobby, &lobby.pile).await;
     next_snapshot(&mut guest_socket, 1).await;
     next_snapshot(&mut pile_socket, 1).await;
@@ -287,19 +335,81 @@ async fn one_pile_request_wins_and_only_the_active_player_can_see_and_place_its_
     let host = next_snapshot(&mut host_socket, 2).await;
     let pile = next_snapshot(&mut pile_socket, 2).await;
     next_snapshot(&mut guest_socket, 2).await;
-    assert_eq!(host["grid"], hidden_grid());
-    assert_eq!(host["piles"], Value::Null);
+    assert_eq!(
+        host["phase"],
+        json!({"type":"setup", "round":1, "waiting_for":[0, 1]})
+    );
+    assert_eq!(host["players"][0]["layout"], hidden_grid());
+    assert_eq!(host["players"][1]["total"], 0);
+    assert_eq!(host["rounds"], json!([]));
     assert!(host["you"].get("token").is_none());
-    assert_eq!(pile["grid"], Value::Null);
+    assert_eq!(pile["piles"]["draw_count"], 150 - 24 - 1);
+    assert!(pile["piles"]["discard_top"].is_number());
 
-    let draw = json!({"type":"choose_pile", "source":"discard"});
+    // Setup: only players reveal, two cards each, before anyone may take a card.
+    for (token, status, code) in [
+        (lobby.pile.as_str(), Status::CONFLICT, "wrong_phase"),
+        (lobby.host.as_str(), Status::FORBIDDEN, "wrong_role"),
+    ] {
+        server
+            .command(
+                &lobby,
+                token,
+                2,
+                json!({"type":"choose_pile", "source":"draw"}),
+            )
+            .await
+            .error(status, code);
+    }
+    let mut current = 2;
+    for token in [&lobby.host, &guest] {
+        for position in [(0, 0), (0, 1)] {
+            let reply = server
+                .command(&lobby, token, current, place("reveal_card", position))
+                .await
+                .expect(Status::OK);
+            current = revision(&reply);
+        }
+        server
+            .command(&lobby, token, current, place("reveal_card", (0, 2)))
+            .await
+            .error(Status::CONFLICT, if token == &guest { "wrong_phase" } else { "reveal_limit" });
+    }
+    let host = wait_for(&mut host_socket, current).await;
+    let guest_view = wait_for(&mut guest_socket, current).await;
+    let pile = wait_for(&mut pile_socket, current).await;
+    assert_eq!(host["players"], guest_view["players"], "layouts are public");
+    assert_eq!(host["players"], pile["players"]);
+    for player in host["players"].as_array().unwrap() {
+        assert_eq!(count_cells(&player["layout"], "hidden"), 10);
+    }
+
+    // The highest revealed pair starts.
+    let active = host["phase"]["active_player_id"].as_u64().unwrap() as usize;
+    let sums: Vec<i64> = (0..2)
+        .map(|seat| visible_cards(&host["players"][seat]["layout"]).iter().sum())
+        .collect();
+    assert_eq!(sums[active], *sums.iter().max().unwrap());
+    assert_eq!(
+        host["phase"],
+        json!({"type":"choose_pile", "round":1, "active_player_id":active, "final_turns":null})
+    );
+    let tokens = [lobby.host.clone(), guest.clone()];
+    let (active_token, idle_token) = (&tokens[active], &tokens[1 - active]);
+    let (active_socket, idle_socket) = if active == 0 {
+        (&mut host_socket, &mut guest_socket)
+    } else {
+        (&mut guest_socket, &mut host_socket)
+    };
+
+    let take = json!({"type":"choose_pile", "source":"discard"});
     server
-        .command(&lobby, &lobby.host, 2, draw.clone())
+        .command(&lobby, active_token, current, take.clone())
         .await
         .error(Status::FORBIDDEN, "wrong_role");
     let (a, b) = tokio::join!(
-        server.command(&lobby, &lobby.pile, 2, draw.clone()),
-        server.command(&lobby, &lobby.pile, 2, draw),
+        server.command(&lobby, &lobby.pile, current, take.clone()),
+        server.command(&lobby, &lobby.pile, current, take),
     );
     let (accepted, rejected) = if a.status == Status::OK {
         (a, b)
@@ -308,60 +418,72 @@ async fn one_pile_request_wins_and_only_the_active_player_can_see_and_place_its_
     };
     let accepted = accepted.expect(Status::OK);
     rejected.error(Status::CONFLICT, "stale_revision");
-    assert_eq!(accepted, next_snapshot(&mut pile_socket, 3).await);
+    current += 1;
+    assert_eq!(accepted, next_snapshot(&mut pile_socket, current).await);
+    let taken = pile["piles"]["discard_top"].clone();
     assert_eq!(accepted["piles"]["discard_top"], Value::Null);
     assert_eq!(accepted["pending_card"], Value::Null);
-    let pending = next_snapshot(&mut host_socket, 3).await;
-    assert_eq!(pending["pending_card"], pile["piles"]["discard_top"]);
-    assert!(pending["pending_card"].is_number());
-    let guest_view = next_snapshot(&mut guest_socket, 3).await;
-    assert_eq!(guest_view["pending_card"], Value::Null);
-    assert_eq!(guest_view["grid"], hidden_grid());
+    assert_eq!(
+        accepted["phase"],
+        json!({
+            "type":"place_card", "round":1, "active_player_id":active, "final_turns":null,
+            "source":"discard", "taken_card":taken,
+        })
+    );
+    let pending = next_snapshot(active_socket, current).await;
+    assert_eq!(pending["pending_card"], taken);
+    let idle_view = next_snapshot(idle_socket, current).await;
+    assert_eq!(idle_view["pending_card"], Value::Null);
 
-    host_socket.close(None).await.unwrap();
-    let mut resumed = server.connect(&lobby, &lobby.host).await;
-    assert_eq!(next_snapshot(&mut resumed, 3).await, pending);
+    // A reconnecting device resumes the same view.
+    active_socket.close(None).await.unwrap();
+    let mut resumed = server.connect(&lobby, active_token).await;
+    assert_eq!(next_snapshot(&mut resumed, current).await, pending);
+
+    for action in ["rematch", "next_round"] {
+        server
+            .command(&lobby, &lobby.host, current, json!({"type": action}))
+            .await
+            .error(Status::CONFLICT, "wrong_phase");
+    }
     server
-        .command(&lobby, &lobby.host, 3, json!({"type":"rematch"}))
-        .await
-        .error(Status::CONFLICT, "wrong_phase");
-    let place = json!({"type":"place_card", "row":0, "column":0});
-    server
-        .command(&lobby, guest, 3, place.clone())
+        .command(&lobby, idle_token, current, place("place_card", (0, 0)))
         .await
         .error(Status::FORBIDDEN, "not_your_turn");
     server
-        .command(
-            &lobby,
-            &lobby.host,
-            3,
-            json!({"type":"place_card", "row":3, "column":0}),
-        )
+        .command(&lobby, active_token, current, place("reject_card", (2, 3)))
+        .await
+        .error(Status::CONFLICT, "must_exchange");
+    server
+        .command(&lobby, active_token, current, place("place_card", (3, 0)))
         .await
         .error(Status::BAD_REQUEST, "invalid_position");
-    assert_eq!(server.snapshot(&lobby, &lobby.host).await, pending);
+    assert_eq!(server.snapshot(&lobby, active_token).await, pending);
+
     let placed = server
-        .command(&lobby, &lobby.host, 3, place)
+        .command(&lobby, active_token, current, place("place_card", (2, 3)))
         .await
         .expect(Status::OK);
-    assert_eq!(placed, next_snapshot(&mut resumed, 4).await);
-    assert_eq!(placed["grid"][0][0], pending["pending_card"]);
+    current += 1;
+    assert_eq!(placed, next_snapshot(&mut resumed, current).await);
+    assert_eq!(placed["players"][active]["layout"][2][3], taken);
     assert_eq!(placed["pending_card"], Value::Null);
+    assert_eq!(placed["piles"]["discard_top"].is_number(), true);
     assert_eq!(
         placed["phase"],
-        json!({"type":"choose_pile", "active_player_id":1, "lap":1})
+        json!({"type":"choose_pile", "round":1, "active_player_id":1 - active, "final_turns":null})
     );
     assert_eq!(
-        next_snapshot(&mut guest_socket, 4).await["grid"],
-        hidden_grid()
+        next_snapshot(idle_socket, current).await["players"],
+        placed["players"]
     );
 }
 
 fn hidden_grid() -> Value {
     json!([
-        [null, null, null, null],
-        [null, null, null, null],
-        [null, null, null, null]
+        ["hidden", "hidden", "hidden", "hidden"],
+        ["hidden", "hidden", "hidden", "hidden"],
+        ["hidden", "hidden", "hidden", "hidden"]
     ])
 }
 
@@ -396,6 +518,10 @@ async fn only_the_host_can_rematch_and_connected_devices_keep_their_sessions() {
             .await
             .error(Status::FORBIDDEN, "wrong_role");
     }
+    server
+        .command(&lobby, &lobby.host, revision, json!({"type":"next_round"}))
+        .await
+        .error(Status::CONFLICT, "wrong_phase");
     assert_eq!(server.snapshot(&lobby, &lobby.pile).await, finished);
 
     let rematch = server
@@ -404,55 +530,48 @@ async fn only_the_host_can_rematch_and_connected_devices_keep_their_sessions() {
         .expect(Status::OK);
     assert_eq!(rematch["revision"], revision + 1);
     assert_eq!(rematch["room_code"], finished["room_code"]);
-    assert_eq!(rematch["players"], finished["players"]);
     assert_eq!(
         rematch["you"],
         json!({"role":"player", "player_id":0, "is_host":true})
     );
     assert_eq!(
         rematch["phase"],
-        json!({"type":"choose_pile", "active_player_id":0, "lap":1})
+        json!({"type":"setup", "round":1, "waiting_for":[0, 1]})
     );
-    assert_eq!(rematch["grid"], hidden_grid());
+    assert_eq!(rematch["rounds"], json!([]));
+    for (player, before) in rematch["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(finished["players"].as_array().unwrap())
+    {
+        assert_eq!(player["name"], before["name"]);
+        assert_eq!(player["total"], 0, "a rematch resets the score pad");
+        assert_eq!(player["layout"], hidden_grid());
+    }
     assert_eq!(rematch["pending_card"], Value::Null);
 
     let guest_rematch = next_snapshot(&mut guest_socket, revision + 1).await;
     assert_eq!(guest_rematch["you"], guest_finished["you"]);
     assert_eq!(guest_rematch["phase"], rematch["phase"]);
-    assert_eq!(guest_rematch["grid"], hidden_grid());
     let pile_rematch = next_snapshot(&mut pile_socket, revision + 1).await;
-    assert_eq!(pile_rematch["phase"], rematch["phase"]);
-    assert_eq!(pile_rematch["piles"]["draw_count"], 95);
+    assert_eq!(pile_rematch["players"], rematch["players"]);
+    assert_eq!(pile_rematch["piles"]["draw_count"], 125);
     assert!(pile_rematch["piles"]["discard_top"].is_number());
-    assert_eq!(pile_rematch["grid"], Value::Null);
 
     server
         .command(&lobby, &lobby.host, revision, json!({"type":"rematch"}))
         .await
         .error(Status::CONFLICT, "stale_revision");
-    let drawn = server
+    server
         .command(
             &lobby,
-            &lobby.pile,
+            &guest,
             revision + 1,
-            json!({"type":"choose_pile", "source":"draw"}),
+            place("reveal_card", (1, 1)),
         )
         .await
         .expect(Status::OK);
-    assert_eq!(drawn["piles"]["draw_count"], 94);
-    let placed = server
-        .command(
-            &lobby,
-            &lobby.host,
-            revision + 2,
-            json!({"type":"place_card", "row":0, "column":0}),
-        )
-        .await
-        .expect(Status::OK);
-    assert_eq!(
-        placed["phase"],
-        json!({"type":"choose_pile", "active_player_id":1, "lap":1})
-    );
 }
 
 struct FinishedMatch {
@@ -462,6 +581,11 @@ struct FinishedMatch {
     snapshot: Value,
 }
 
+/// Plays complete rounds until the game ends, checking each rule through the API.
+///
+/// Every turn reveals or replaces exactly one hidden card: cards from the discard pile are
+/// exchanged into the first hidden position, and cards from the draw pile are rejected in favour
+/// of revealing it. Every fourth turn takes the discard pile.
 async fn play_match(player_count: usize) -> FinishedMatch {
     let server = Server::start().await;
     let lobby = server.create().await;
@@ -473,7 +597,7 @@ async fn play_match(player_count: usize) -> FinishedMatch {
             .expect(Status::CREATED);
         players.push(session["token"].as_str().unwrap().into());
     }
-    server
+    let mut snapshot = server
         .command(
             &lobby,
             &lobby.host,
@@ -484,90 +608,211 @@ async fn play_match(player_count: usize) -> FinishedMatch {
         .expect(Status::OK);
 
     let mut refill_seen = false;
-    for lap in 1..=6 {
-        let position = lap - 1;
+    let mut totals = vec![0; player_count];
+    let mut previous_finisher = None;
+    let mut turn = 0;
+    for round in 1.. {
+        assert!(round <= 40, "the game did not reach 100 points");
+        assert_eq!(snapshot["phase"]["type"], "setup");
+        assert_eq!(snapshot["phase"]["round"], round);
+        assert_eq!(
+            snapshot["piles"]["draw_count"],
+            150 - 12 * player_count - 1
+        );
         for (seat, token) in players.iter().enumerate() {
-            let pile = server.snapshot(&lobby, &lobby.pile).await;
-            assert_eq!(
-                pile["phase"],
-                json!({"type":"choose_pile", "active_player_id":seat, "lap":lap})
-            );
-            let source = if lap == 1 && seat == 0 {
-                "discard"
-            } else {
-                "draw"
-            };
+            for position in [(0, 0), (1, 1)] {
+                snapshot = server
+                    .command(&lobby, token, revision(&snapshot), place("reveal_card", position))
+                    .await
+                    .expect(Status::OK);
+            }
+            assert_eq!(count_cells(&snapshot["players"][seat]["layout"], "hidden"), 10);
+        }
+
+        let starter = snapshot["phase"]["active_player_id"].as_u64().unwrap() as usize;
+        match previous_finisher {
+            None => {
+                let sums: Vec<i64> = (0..player_count)
+                    .map(|seat| visible_cards(&snapshot["players"][seat]["layout"]).iter().sum())
+                    .collect();
+                assert_eq!(sums[starter], *sums.iter().max().unwrap());
+            }
+            Some(finisher) => assert_eq!(starter, finisher),
+        }
+
+        let mut finisher = None;
+        let mut expected_active = starter;
+        let mut draw_count = snapshot["piles"]["draw_count"].as_u64().unwrap();
+        while snapshot["phase"]["type"] == "choose_pile" {
+            let phase = &snapshot["phase"];
+            let active = phase["active_player_id"].as_u64().unwrap() as usize;
+            assert_eq!(active, expected_active, "play proceeds clockwise");
+            assert_ne!(Some(active), finisher, "the finisher takes no extra turn");
+            let token = &players[active];
+            let source = if turn % 4 == 3 { "discard" } else { "draw" };
+            let discard_top = snapshot["piles"]["discard_top"].clone();
+            assert!(discard_top.is_number());
+
             let selected = server
                 .command(
                     &lobby,
                     &lobby.pile,
-                    pile["revision"].as_u64().unwrap(),
+                    revision(&snapshot),
                     json!({"type":"choose_pile", "source":source}),
                 )
                 .await
                 .expect(Status::OK);
-            let revision = selected["revision"].as_u64().unwrap();
-            if lap == 2 && seat == 0 {
-                server
-                    .command(
-                        &lobby,
-                        token,
-                        revision,
-                        json!({"type":"place_card", "row":0, "column":0}),
-                    )
-                    .await
-                    .error(Status::CONFLICT, "occupied_position");
+            let held = server.snapshot(&lobby, token).await;
+            let card = held["pending_card"].clone();
+            assert!(card.is_number());
+            if source == "discard" {
+                assert_eq!(card, discard_top);
+                assert_eq!(selected["phase"]["taken_card"], card);
+            } else {
+                assert_eq!(selected["phase"]["taken_card"], Value::Null);
+                assert_eq!(selected["piles"]["draw_count"], draw_count - 1);
             }
-            let placed = server
-                .command(
-                    &lobby,
-                    token,
-                    revision,
-                    json!({"type":"place_card", "row":position / 4, "column":position % 4}),
-                )
+            let bystander = &players[(active + 1) % player_count];
+            assert_eq!(
+                server.snapshot(&lobby, bystander).await["pending_card"],
+                Value::Null
+            );
+
+            let layout = &held["players"][active]["layout"];
+            let hidden = count_cells(layout, "hidden");
+            let target = first_cell(layout, |cell| *cell == "hidden").unwrap();
+            let action = if source == "discard" { "place_card" } else { "reject_card" };
+            snapshot = server
+                .command(&lobby, token, revision(&held), place(action, target))
                 .await
                 .expect(Status::OK);
-            if source == "draw" && pile["piles"]["draw_count"] == 1 {
-                let refilled = server.snapshot(&lobby, &lobby.pile).await;
-                assert!(refilled["piles"]["draw_count"].as_u64().unwrap() > 0);
-                refill_seen = true;
+            turn += 1;
+
+            let after = &snapshot["players"][active]["layout"];
+            if snapshot["phase"]["type"] == "choose_pile" {
+                let cell = &after[target.0][target.1];
+                let removed = *cell == "removed";
+                if action == "place_card" {
+                    assert!(removed || *cell == card);
+                } else {
+                    assert!(removed || cell.is_number());
+                    if !removed {
+                        assert_eq!(snapshot["piles"]["discard_top"], card);
+                    }
+                }
+                assert_eq!(count_cells(after, "hidden"), hidden - 1);
+                let new_draw_count = snapshot["piles"]["draw_count"].as_u64().unwrap();
+                if new_draw_count > draw_count {
+                    refill_seen = true;
+                }
+                draw_count = new_draw_count;
             }
-            let grid = placed["grid"].as_array().unwrap();
-            let visible = grid
-                .iter()
-                .flat_map(|row| row.as_array().unwrap())
-                .filter(|cell| cell.is_number())
-                .count();
-            let last_turn = lap == 6 && seat == player_count - 1;
-            assert_eq!(visible, if last_turn { 12 } else { lap });
+
+            let final_turns = &snapshot["phase"]["final_turns"];
+            match finisher {
+                None if hidden == 1 => {
+                    finisher = Some(active);
+                    if snapshot["phase"]["type"] == "choose_pile" {
+                        assert_eq!(
+                            *final_turns,
+                            json!({"finisher_id":active, "remaining":player_count - 1})
+                        );
+                    }
+                }
+                None => assert_eq!(*final_turns, Value::Null),
+                Some(finisher) => {
+                    if snapshot["phase"]["type"] == "choose_pile" {
+                        assert_eq!(final_turns["finisher_id"], finisher);
+                    }
+                }
+            }
+            expected_active = (active + 1) % player_count;
         }
+
+        // Every other player had exactly one final turn before scoring.
+        let finisher = finisher.expect("someone revealed every card");
+        assert_eq!(expected_active, finisher);
+        let result = snapshot["rounds"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(snapshot["rounds"].as_array().unwrap().len(), round);
+        assert_eq!(result["round"], round);
+        assert_eq!(result["finisher_id"], finisher);
+
+        let mut raws = Vec::new();
+        for seat in 0..player_count {
+            let layout = &snapshot["players"][seat]["layout"];
+            assert_eq!(count_cells(layout, "hidden"), 0, "all cards are revealed");
+            for column in 0..4 {
+                let column: Vec<_> = (0..3).map(|row| layout[row][column].clone()).collect();
+                let all_removed = column.iter().all(|cell| *cell == "removed");
+                let any_removed = column.iter().any(|cell| *cell == "removed");
+                assert_eq!(all_removed, any_removed, "columns are removed whole");
+                assert!(
+                    any_removed || !(column[0] == column[1] && column[1] == column[2]),
+                    "a matching column remains: {column:?}"
+                );
+            }
+            raws.push(visible_cards(layout).iter().sum::<i64>());
+        }
+        let doubled = raws[finisher] > 0
+            && (0..player_count).any(|seat| seat != finisher && raws[seat] <= raws[finisher]);
+        for seat in 0..player_count {
+            let score = &result["scores"][seat];
+            let penalised = doubled && seat == finisher;
+            let recorded = if penalised { 2 * raws[seat] } else { raws[seat] };
+            totals[seat] += recorded;
+            assert_eq!(
+                *score,
+                json!({
+                    "player_id":seat, "card_total":raws[seat], "doubled":penalised,
+                    "score":recorded, "total":totals[seat],
+                })
+            );
+            assert_eq!(snapshot["players"][seat]["total"], totals[seat]);
+        }
+
+        if totals.iter().any(|&total| total >= 100) {
+            let lowest = *totals.iter().min().unwrap();
+            let winners: Vec<_> = (0..player_count)
+                .filter(|&seat| totals[seat] == lowest)
+                .collect();
+            assert_eq!(
+                snapshot["phase"],
+                json!({"type":"finished", "round":round, "winners":winners})
+            );
+            break;
+        }
+        assert_eq!(
+            snapshot["phase"],
+            json!({"type":"round_over", "round":round, "next_player_id":finisher})
+        );
+        let next = json!({"type":"next_round"});
+        {
+            server
+                .command(&lobby, &players[1], revision(&snapshot), next.clone())
+                .await
+                .error(Status::FORBIDDEN, "wrong_role");
+        }
+        snapshot = server
+            .command(&lobby, &lobby.host, revision(&snapshot), next)
+            .await
+            .expect(Status::OK);
+        previous_finisher = Some(finisher);
     }
 
     assert_eq!(refill_seen, player_count == 8);
     let finished = server.snapshot(&lobby, &lobby.pile).await;
-    assert_eq!(finished["phase"]["type"], "finished");
-    for (seat, token) in players.iter().enumerate() {
+    assert_eq!(finished["phase"], snapshot["phase"]);
+    for token in &players {
         let view = server.snapshot(&lobby, token).await;
         assert_eq!(view["phase"], finished["phase"]);
-        let cards: Vec<_> = view["grid"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|row| row.as_array().unwrap())
-            .map(|card| card.as_u64().unwrap())
-            .collect();
-        assert_eq!(cards.len(), 12);
-        assert!(cards.iter().all(|rank| (1..=10).contains(rank)));
-        assert_eq!(
-            view["phase"]["scores"][seat]["card_total"],
-            cards.iter().sum::<u64>()
-        );
+        assert_eq!(view["players"], finished["players"]);
+        assert_eq!(view["rounds"], finished["rounds"]);
     }
     server
         .command(
             &lobby,
             &lobby.pile,
-            finished["revision"].as_u64().unwrap(),
+            revision(&finished),
             json!({"type":"choose_pile", "source":"draw"}),
         )
         .await

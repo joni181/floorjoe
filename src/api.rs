@@ -291,17 +291,32 @@ impl IntoResponse for Rejection {
             Self::NotYourTurn => (
                 Status::FORBIDDEN,
                 "not_your_turn",
-                "Only the active player can place the drawn card.",
+                "Only the active player can play the selected card.",
             ),
             Self::InvalidPosition => (
                 Status::BAD_REQUEST,
                 "invalid_position",
                 "Choose a row from 0 to 2 and a column from 0 to 3.",
             ),
+            Self::RemovedPosition => (
+                Status::CONFLICT,
+                "removed_position",
+                "That column has been removed from the layout.",
+            ),
             Self::OccupiedPosition => (
                 Status::CONFLICT,
                 "occupied_position",
                 "Choose a card that is still face down.",
+            ),
+            Self::RevealLimit => (
+                Status::CONFLICT,
+                "reveal_limit",
+                "You have already revealed two cards for this round.",
+            ),
+            Self::MustExchange => (
+                Status::CONFLICT,
+                "must_exchange",
+                "A card taken from the discard pile must be exchanged into your layout.",
             ),
             Self::EmptyPile => (
                 Status::CONFLICT,

@@ -10,7 +10,7 @@ import {
 } from './api';
 import {
   connectionScreen, header, landing, pileEntry, playerEntry, roomView,
-  type Draft, type EntryMode, type InviteKind,
+  type Draft, type EntryMode, type InviteKind, type PlaceMode,
 } from './views';
 
 const top = document.querySelector<HTMLElement>('#top')!;
@@ -24,6 +24,7 @@ const draft: Draft = { name: '', room: validCode(initialRoom) ? initialRoom : ''
 let mode: EntryMode = draft.room ? 'join' : 'host';
 let inviteKind: InviteKind = 'players';
 let roomLinks = false;
+let placeMode: PlaceMode = 'exchange';
 let session: Session | null = null;
 let snapshot: Snapshot | null = null;
 let connection: ReturnType<typeof connectRoom> | null = null;
@@ -66,7 +67,7 @@ function focusSelector(): string | null {
   if (!(active instanceof HTMLElement) || !screen.contains(active)) return null;
   if (active instanceof HTMLInputElement && active.name) return `[name="${active.name}"]`;
   const { action, row, column } = active.dataset;
-  if (action === 'place') return `[data-action="place"][data-row="${row}"][data-column="${column}"]`;
+  if (action === 'cell') return `[data-action="cell"][data-row="${row}"][data-column="${column}"]`;
   return action ? `[data-action="${action}"]` : null;
 }
 
@@ -76,7 +77,7 @@ function render(): void {
   if (!role) screen.innerHTML = landing();
   else if (!session) screen.innerHTML = role === 'player' ? playerEntry(mode, draft, busy) : pileEntry(draft, busy);
   else if (!snapshot || status === 'expired') screen.innerHTML = connectionScreen(status);
-  else screen.innerHTML = roomView(snapshot, session, inviteKind, status === 'live' && !busy, roomLinks);
+  else screen.innerHTML = roomView(snapshot, session, inviteKind, status === 'live' && !busy, roomLinks, placeMode);
 
   // Keep the focus on an input or button that remains available after a live update.
   if (selection) screen.querySelector<HTMLElement>(selection)?.focus({ preventScroll: true });
@@ -92,8 +93,23 @@ function receive(current: Snapshot): void {
     render();
     return;
   }
+  // A drawn card starts each turn in exchange mode.
+  const phase = current.phase;
+  const before = snapshot?.phase;
+  const sameTurn = phase.type === 'place_card' && before?.type === 'place_card'
+    && before.round === phase.round && before.active_player_id === phase.active_player_id;
+  if (!sameTurn) placeMode = 'exchange';
   snapshot = current;
   render();
+}
+
+/** Tapping a card reveals it during setup, or plays the held card on it during a turn. */
+function cellAction(row: number, column: number): Action | null {
+  const phase = snapshot?.phase;
+  if (phase?.type === 'setup') return { type: 'reveal_card', row, column };
+  if (phase?.type !== 'place_card') return null;
+  const rejecting = phase.source === 'draw' && placeMode === 'reject';
+  return { type: rejecting ? 'reject_card' : 'place_card', row, column };
 }
 
 function attach(newSession: Session): void {
@@ -258,8 +274,15 @@ screen.addEventListener('click', (event) => {
       if (!snapshot || window.confirm('Leave this seat on this device? Your place at the table will stay reserved.')) clearSeat();
       return;
     case 'start': case 'rematch': return void play({ type: action });
+    case 'next-round': return void play({ type: 'next_round' });
     case 'draw': case 'discard': return void play({ type: 'choose_pile', source: action });
-    case 'place': return void play({ type: 'place_card', row: Number(row), column: Number(column) });
+    case 'mode-exchange': case 'mode-reject':
+      placeMode = action === 'mode-reject' ? 'reject' : 'exchange';
+      return render();
+    case 'cell': {
+      const move = cellAction(Number(row), Number(column));
+      return void (move && play(move));
+    }
   }
 });
 

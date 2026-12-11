@@ -13,8 +13,9 @@ On the server computer, open `http://localhost:8080`. On other devices connected
 
 1. On a player device, create a room. Invite the other players with the room code or player link.
 2. On the center device, open the private pairing link from the host's lobby. Keep the center screen where all players can reach it.
-3. When everyone has joined, the host starts the game. Choose a pile on the center screen, then place the selected card on the active player's screen.
-4. After the scores appear, the host can start a rematch with the same players and center device.
+3. When everyone has joined, the host starts the game. Each player turns over two cards on their own screen.
+4. On each turn, choose a pile on the center screen. The active player then swaps the card into their layout, or discards a drawn card and turns over a face-down card.
+5. After each round's scores appear, the host deals the next round. When the game ends, the host can start a rematch with the same players and center device.
 
 For Home Screen installation on iPhone or iPad, serve the app from an HTTPS address trusted by the devices. Forward both HTTP and WebSocket traffic to the same server when using an HTTPS reverse proxy. In Safari, use **Share → Add to Home Screen** and turn on **Open as Web App** when offered. The game needs a live connection to the server during play. [Apple's iPhone guide](https://support.apple.com/en-tj/guide/iphone/iphea86e5236/ios) · [Apple's iPad guide](https://support.apple.com/en-ke/guide/ipad/ipad8f1f7a29/ipados) · [Browser secure contexts](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)
 
@@ -34,7 +35,7 @@ The server binds to `0.0.0.0:8080` by default. Use `FLOORJOE_BIND` to override t
 
 ## Try a turn from the terminal
 
-Start the server as shown above, then paste this block into a second Bash or Zsh terminal with `curl` and `jq` installed. It creates a room, adds a second player, and uses the pile session to draw for the host. The host then places that card in the top-left cell.
+Start the server as shown above, then paste this block into a second Bash or Zsh terminal with `curl` and `jq` installed. It creates a room and adds a second player. Both players turn over the first two cards of their top row. The pile session then draws for the starting player, who swaps the card into the bottom-right position.
 
 ```bash
 (
@@ -43,7 +44,8 @@ Start the server as shown above, then paste this block into a second Bash or Zsh
   post() { curl -fsS -H 'Content-Type: application/json' "$@"; }
   view() { curl -fsS -H "Authorization: Bearer $1" "$room"; }
   move() {
-    body=$(jq -nc --argjson revision "$2" --argjson action "$3" '{revision: $revision, action: $action}')
+    revision=$(view "$1" | jq -r '.revision')
+    body=$(jq -nc --argjson revision "$revision" --argjson action "$2" '{revision: $revision, action: $action}')
     post -H "Authorization: Bearer $1" -d "$body" "$room/commands"
   }
 
@@ -51,19 +53,26 @@ Start the server as shown above, then paste this block into a second Bash or Zsh
   room="$api/$(jq -r '.room_code' <<< "$created")"
   host=$(jq -r '.player.token' <<< "$created")
   pile=$(jq -r '.pile.token' <<< "$created")
-  post -d '{"name":"Sam"}' "$room/join" >/dev/null
+  guest=$(post -d '{"name":"Sam"}' "$room/join" | jq -r '.token')
+  tokens=("$host" "$guest")
 
-  revision=$(view "$host" | jq -r '.revision')
-  started=$(move "$host" "$revision" '{"type":"start"}')
-  move "$pile" "$(jq -r '.revision' <<< "$started")" '{"type":"choose_pile","source":"draw"}' >/dev/null
-  pending=$(view "$host")
-  echo "Drawn card: $(jq -r '.pending_card' <<< "$pending")"
-  move "$host" "$(jq -r '.revision' <<< "$pending")" '{"type":"place_card","row":0,"column":0}' |
-    jq '{players, phase, grid}'
+  move "$host" '{"type":"start"}' >/dev/null
+  for token in "${tokens[@]}"; do
+    for column in 0 1; do
+      move "$token" "{\"type\":\"reveal_card\",\"row\":0,\"column\":$column}" >/dev/null
+    done
+  done
+
+  seat=$(view "$pile" | jq -r '.phase.active_player_id')
+  player=${tokens[@]:$seat:1}
+  move "$pile" '{"type":"choose_pile","source":"draw"}' >/dev/null
+  echo "Seat $seat drew: $(view "$player" | jq -r '.pending_card')"
+  move "$player" '{"type":"place_card","row":2,"column":3}' |
+    jq -c --argjson seat "$seat" '.phase, .players[$seat].layout[]'
 )
 ```
 
-The grid shows the placed card in the top-left cell, and `phase.active_player_id` is `1`, Sam's seat.
+The starting seat's bottom-right card now shows the drawn card, and the next seat is choosing a pile.
 
 ## Run the backend tests
 
@@ -71,21 +80,23 @@ The grid shows the placed card in the top-left cell, and `phase.active_player_id
 cargo test --locked
 ```
 
-The tests start their own servers on temporary ports. They exercise complete two-player and eight-player matches through HTTP, check WebSocket privacy, reconnects and rematches, and verify deck accounting, pile recycling, and scoring ties. The Docker build stage can run the same suite.
+The unit tests in `src/room/tests.rs` cover each rule in [the game rules](docs/game%20rules.md): the deck, setup reveals, the starting player, exchanges and rejections, column removal, the final turns, the finisher's penalty, the end of the game, and pile recycling. The API tests start their own servers on temporary ports. They play complete multi-round two-player and eight-player games through HTTP and check every recorded score against the final layouts. They also check WebSocket privacy, reconnects and rematches. The Docker build stage can run the same suite.
 
 ```sh
 docker build --target build -t floorjoe-build .
 docker run --rm floorjoe-build cargo test --locked
 ```
 
-## Prototype rules
+## Rules
 
-The prototype uses 120 cards with 12 copies of each rank from 1 to 10. The server deals everyone a face-down grid of three rows and four columns and turns over one card to begin the discard pile. The host starts the match and takes the first turn. Seats follow join order.
+[docs/game rules.md](docs/game%20rules.md) has the complete rules. The server enforces them as written.
 
-1. On the center device, choose the draw pile or the top discard for the current player.
-2. On their own device, that player sees the selected card and must place it face up in a still-hidden position. The replaced card goes onto the discard pile.
-3. If the draw pile is empty, the server shuffles the cards underneath the top discard to refill it before play continues.
-4. After six turns per player, reveal the remaining cards. Add the values in each grid and deduct 10 points for each row whose four cards are strictly increasing from left to right. The lowest total wins and ties share the win.
+- The deck has 150 cards from −2 to 12. Everyone gets twelve face-down cards in four columns of three and turns over two of them. In the first round, the highest revealed pair starts; ties are drawn at random. Later rounds start with the previous round's finisher.
+- On a turn, the center screen takes the top card of the draw pile or the discard pile. A discard must be swapped into the player's layout. A drawn card can be swapped in, or discarded so that the player turns over one of their face-down cards. Swaps can target face-up or face-down cards.
+- A column of three equal face-up cards is discarded at once, on top of the card the turn replaced.
+- The first player with no face-down cards finishes the round. Everyone else plays one more turn. All cards are then turned over, matching columns are removed, and the layouts are scored. A finisher with a positive sum is doubled unless their sum is strictly the lowest.
+- When the draw pile runs out, the cards under the top discard are shuffled into a new draw pile.
+- After any round that leaves a total at 100 or more, the lowest total wins. Tied players share the win.
 
 ## Device protocol
 
@@ -101,36 +112,56 @@ All room endpoints are under `/api/rooms`. JSON requests use `Content-Type: appl
 
 A player session has `token`, `role: "player"`, `player_id`, and `is_host`. The pile session has `token` and `role: "pile"`. Save the room code and token on each device to resume that seat after a reload or lost connection. Keep the pile token on the center device after pairing.
 
-Commands require the `revision` from the last snapshot. This makes actions conditional on the state the device saw. Here is a placement request at revision 3.
+Commands require the `revision` from the last snapshot. This makes actions conditional on the state the device saw. Here is a placement request at revision 7.
 
 ```json
-{"revision":3,"action":{"type":"place_card","row":0,"column":2}}
+{"revision":7,"action":{"type":"place_card","row":0,"column":2}}
 ```
 
 | Action object | Device | Allowed phase |
 | --- | --- | --- |
 | `{"type":"start"}` | Host player | `lobby`, with at least two players |
+| `{"type":"reveal_card","row":0,"column":2}` | Any player | `setup`, on one of their face-down cards, twice per round |
 | `{"type":"choose_pile","source":"draw"}` or `{"type":"choose_pile","source":"discard"}` | Pile | `choose_pile` |
-| `{"type":"place_card","row":0,"column":2}` | Active player | `place_card`, on a hidden position |
-| `{"type":"rematch"}` | Host player | `finished`. Deals a new match with the same room and device sessions. |
+| `{"type":"place_card","row":0,"column":2}` | Active player | `place_card`. Swaps the held card with any card still in the layout. |
+| `{"type":"reject_card","row":0,"column":2}` | Active player | `place_card` with `source: "draw"`. Discards the drawn card and turns over that face-down card. |
+| `{"type":"next_round"}` | Host player | `round_over`. Deals the next round. Totals carry over. |
+| `{"type":"rematch"}` | Host player | `finished`. Deals a new game with the same room and device sessions. |
 
 Rows and columns are zero-based. Rejected actions leave the room unchanged. Game errors have `error` and `message` fields. On `409 stale_revision`, use the latest snapshot before offering the action again. If WebSocket and HTTP responses arrive out of order, keep the snapshot with the highest revision. The event stream can coalesce rapid changes because every message is a full snapshot.
 
-This example shows the active player's snapshot after the center device selects a pile.
+This example shows the active player's snapshot after the center device draws for them in round 2.
 
 ```json
 {
   "room_code": "AB2DEF",
-  "revision": 3,
+  "revision": 7,
   "you": {"role":"player","player_id":0,"is_host":true},
-  "players": [{"id":0,"name":"Jo"},{"id":1,"name":"Sam"}],
-  "phase": {"type":"place_card","active_player_id":0,"lap":1},
-  "grid": [[null,null,null,null],[null,null,null,null],[null,null,null,null]],
+  "players": [
+    {"id":0,"name":"Jo","total":24,"layout":[[11,-1,"hidden","hidden"],["hidden","hidden","hidden","hidden"],["hidden","hidden","hidden","hidden"]]},
+    {"id":1,"name":"Sam","total":58,"layout":[[5,"hidden","removed","hidden"],["hidden",4,"removed","hidden"],["hidden","hidden","removed","hidden"]]}
+  ],
+  "phase": {"type":"place_card","round":2,"active_player_id":0,"final_turns":null,"source":"draw","taken_card":null},
   "pending_card": 4,
-  "piles": null
+  "piles": {"draw_count":112,"discard_top":7},
+  "rounds": [{"round":1,"finisher_id":0,"scores":[
+    {"player_id":0,"card_total":12,"doubled":true,"score":24,"total":24},
+    {"player_id":1,"card_total":58,"doubled":false,"score":58,"total":58}
+  ]}]
 }
 ```
 
-`you` describes the session role without its token. `phase.type` is `lobby`, `choose_pile`, `place_card`, or `finished`. The two turn phases include the active player ID and lap number. `finished` carries `scores` with `player_id`, `card_total`, `ascending_rows`, and `total`, plus the `winners` array of player IDs.
+`you` describes the session role without its token. Each layout is public, because nobody knows the values of the face-down cards, including their owner. A cell is a card value, `"hidden"` for a face-down card, or `"removed"` for a discarded column. `total` is the player's cumulative score. In the lobby, layouts and `piles` are `null`.
 
-A player sees their grid, where `null` cells are hidden. The drawn card is private to the active player until placement. The pile display sees `piles: {"draw_count":94,"discard_top":7}` instead of a grid. In the lobby, both views have `grid: null` and `piles: null`.
+`phase.type` is one of these:
+
+| Phase | Fields |
+| --- | --- |
+| `lobby` | None |
+| `setup` | `round`, and `waiting_for` with the IDs of players who still need to turn over cards |
+| `choose_pile` | `round`, `active_player_id`, and `final_turns` |
+| `place_card` | The `choose_pile` fields plus `source`. When the source is the discard pile, `taken_card` shows the public card that was taken. |
+| `round_over` | `round` and `next_player_id`, the finisher who starts the next round |
+| `finished` | `round` and `winners`, the IDs of the players with the lowest total |
+
+After a player finishes, `final_turns` is `{"finisher_id":0,"remaining":1}`. `remaining` counts the final turns left, including the current one. Before that, it is `null`. A card drawn from the draw pile is visible only in the active player's `pending_card`. `rounds` lists every scored round. `card_total` is the layout's sum after column removal, `score` is the recorded score after any doubling, and `total` is the cumulative score.

@@ -1,4 +1,4 @@
-use rand::seq::SliceRandom;
+use rand::seq::{IndexedRandom, SliceRandom};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -9,9 +9,11 @@ mod tests;
 const MAX_PLAYERS: usize = 8;
 const ROWS: usize = 3;
 const COLUMNS: usize = 4;
-const LAPS: usize = 6;
-type Card = u8;
-type GridView = [[Option<Card>; COLUMNS]; ROWS];
+const SETUP_REVEALS: usize = 2;
+const GAME_END_TOTAL: i32 = 100;
+type Card = i8;
+type Layout = [[Option<Cell>; COLUMNS]; ROWS];
+type LayoutView = [[CellView; COLUMNS]; ROWS];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
@@ -26,7 +28,10 @@ pub enum Rejection {
     WrongPhase,
     NotYourTurn,
     InvalidPosition,
+    RemovedPosition,
     OccupiedPosition,
+    RevealLimit,
+    MustExchange,
     EmptyPile,
 }
 
@@ -40,12 +45,15 @@ pub struct Command {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Action {
     Start,
+    NextRound,
     Rematch,
+    RevealCard { row: usize, column: usize },
     ChoosePile { source: Pile },
     PlaceCard { row: usize, column: usize },
+    RejectCard { row: usize, column: usize },
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Pile {
     Draw,
@@ -75,6 +83,17 @@ struct Player {
 struct PlayerView {
     id: usize,
     name: String,
+    total: i32,
+    layout: Option<LayoutView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CellView {
+    Hidden,
+    Removed,
+    #[serde(untagged)]
+    Card(Card),
 }
 
 #[derive(Serialize)]
@@ -84,27 +103,47 @@ pub struct Snapshot {
     you: Viewer,
     players: Vec<PlayerView>,
     phase: PhaseView,
-    grid: Option<GridView>,
     pending_card: Option<Card>,
     piles: Option<PilesView>,
+    rounds: Vec<RoundResult>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum PhaseView {
     Lobby,
+    Setup {
+        round: usize,
+        waiting_for: Vec<usize>,
+    },
     ChoosePile {
+        round: usize,
         active_player_id: usize,
-        lap: usize,
+        final_turns: Option<FinalTurns>,
     },
     PlaceCard {
+        round: usize,
         active_player_id: usize,
-        lap: usize,
+        final_turns: Option<FinalTurns>,
+        source: Pile,
+        /// The card taken from the discard pile was face up, so everyone may see it.
+        taken_card: Option<Card>,
+    },
+    RoundOver {
+        round: usize,
+        next_player_id: usize,
     },
     Finished {
-        scores: Vec<Score>,
+        round: usize,
         winners: Vec<usize>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct FinalTurns {
+    finisher_id: usize,
+    /// Final turns still to play, including the current one.
+    remaining: usize,
 }
 
 #[derive(Serialize)]
@@ -177,19 +216,28 @@ impl Room {
                 if self.players.len() < 2 {
                     return Err(Rejection::NeedPlayers);
                 }
-                self.game = Some(Game::deal(self.players.len()));
+                self.game = Some(Game::new(self.players.len()));
+            }
+            (Action::NextRound, Viewer::Player { is_host: true, .. }) => {
+                self.game_mut()?.next_round()?;
             }
             (Action::Rematch, Viewer::Player { is_host: true, .. }) => {
-                if !matches!(self.game_mut()?.turn, Turn::Finished(_)) {
+                if !self.game_mut()?.finished() {
                     return Err(Rejection::WrongPhase);
                 }
-                self.game = Some(Game::deal(self.players.len()));
+                self.game = Some(Game::new(self.players.len()));
+            }
+            (Action::RevealCard { row, column }, Viewer::Player { player_id, .. }) => {
+                self.game_mut()?.reveal_setup_card(player_id, row, column)?;
             }
             (Action::ChoosePile { source }, Viewer::Pile) => {
                 self.game_mut()?.choose_pile(source)?;
             }
             (Action::PlaceCard { row, column }, Viewer::Player { player_id, .. }) => {
-                self.game_mut()?.place_card(player_id, row, column)?;
+                self.game_mut()?.exchange(player_id, row, column)?;
+            }
+            (Action::RejectCard { row, column }, Viewer::Player { player_id, .. }) => {
+                self.game_mut()?.reject(player_id, row, column)?;
             }
             _ => return Err(Rejection::WrongRole),
         }
@@ -218,44 +266,37 @@ impl Room {
     }
 
     fn view(&self, viewer: Viewer) -> Snapshot {
-        let mut snapshot = Snapshot {
+        let game = self.game.as_ref();
+        let players = self
+            .players
+            .iter()
+            .enumerate()
+            .map(|(id, player)| PlayerView {
+                id,
+                name: player.name.clone(),
+                total: game.map_or(0, |game| game.totals[id]),
+                layout: game.map(|game| game.layout_view(id)),
+            })
+            .collect();
+        let pending_card = match (game, viewer) {
+            (Some(game), Viewer::Player { player_id, .. }) if player_id == game.active => {
+                game.held_card().map(|(card, _)| card)
+            }
+            _ => None,
+        };
+        Snapshot {
             room_code: self.code.clone(),
             revision: *self.revision.borrow(),
             you: viewer,
-            players: self
-                .players
-                .iter()
-                .enumerate()
-                .map(|(id, player)| PlayerView {
-                    id,
-                    name: player.name.clone(),
-                })
-                .collect(),
-            phase: PhaseView::Lobby,
-            grid: None,
-            pending_card: None,
-            piles: None,
-        };
-        if let Some(game) = &self.game {
-            snapshot.phase = game.phase();
-            match viewer {
-                Viewer::Player { player_id, .. } => {
-                    snapshot.grid = Some(game.grid_view(player_id));
-                    if player_id == game.active_player()
-                        && let Turn::PlaceCard(card) = game.turn
-                    {
-                        snapshot.pending_card = Some(card);
-                    }
-                }
-                Viewer::Pile => {
-                    snapshot.piles = Some(PilesView {
-                        draw_count: game.draw.len(),
-                        discard_top: game.discard.last().copied(),
-                    });
-                }
-            }
+            players,
+            phase: game.map_or(PhaseView::Lobby, Game::phase),
+            pending_card,
+            piles: game.map(|game| PilesView {
+                draw_count: game.draw.len(),
+                discard_top: game.discard.last().copied(),
+            }),
+            rounds: game.map_or_else(Vec::new, |game| game.history.clone()),
         }
-        snapshot
     }
 }
 
@@ -288,101 +329,239 @@ impl Player {
     }
 }
 
+/// The full deck: 150 cards from −2 through 12.
+fn deck() -> Vec<Card> {
+    (-2..=12)
+        .flat_map(|value| {
+            let copies = match value {
+                -2 => 5,
+                0 => 15,
+                _ => 10,
+            };
+            std::iter::repeat_n(value, copies)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Cell {
     card: Card,
-    revealed: bool,
+    face_up: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RoundResult {
+    round: usize,
+    finisher_id: usize,
+    scores: Vec<RoundScore>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct RoundScore {
+    player_id: usize,
+    /// Sum of the cards left in the layout after the final reveal and column removal.
+    card_total: i32,
+    /// The finisher's positive sum was doubled because they were not strictly lowest.
+    doubled: bool,
+    /// Points recorded for this round.
+    score: i32,
+    /// Cumulative total after this round.
+    total: i32,
+}
+
+enum Step {
+    /// Every player reveals two cards of their choice.
+    Setup,
+    ChoosePile,
+    Holding { card: Card, source: Pile },
+    /// The round is scored; `history` holds its result.
+    Over,
 }
 
 struct Game {
-    grids: Vec<[[Cell; COLUMNS]; ROWS]>,
+    round: usize,
+    layouts: Vec<Layout>,
     draw: Vec<Card>,
     discard: Vec<Card>,
-    completed_turns: usize,
-    turn: Turn,
-}
-
-enum Turn {
-    ChoosePile,
-    PlaceCard(Card),
-    Finished(Vec<Score>),
-}
-
-#[derive(Clone, Serialize)]
-struct Score {
-    player_id: usize,
-    card_total: u16,
-    ascending_rows: u16,
-    total: i16,
+    /// Who opens play after setup. `None` lets the highest revealed pair decide.
+    starter: Option<usize>,
+    active: usize,
+    final_turns: Option<FinalTurns>,
+    step: Step,
+    totals: Vec<i32>,
+    history: Vec<RoundResult>,
 }
 
 impl Game {
-    fn deal(player_count: usize) -> Self {
-        let mut draw: Vec<Card> = (0..12).flat_map(|_| 1..=10).collect();
+    fn new(player_count: usize) -> Self {
+        let mut game = Self {
+            round: 0,
+            layouts: Vec::new(),
+            draw: Vec::new(),
+            discard: Vec::new(),
+            starter: None,
+            active: 0,
+            final_turns: None,
+            step: Step::Over,
+            totals: vec![0; player_count],
+            history: Vec::new(),
+        };
+        game.deal(None);
+        game
+    }
+
+    fn player_count(&self) -> usize {
+        self.totals.len()
+    }
+
+    fn deal(&mut self, starter: Option<usize>) {
+        let mut draw = deck();
         draw.shuffle(&mut rand::rng());
-        let grids = (0..player_count)
+        self.layouts = (0..self.player_count())
             .map(|_| {
                 std::array::from_fn(|_| {
-                    std::array::from_fn(|_| Cell {
-                        card: draw.pop().expect("deal fits in deck"),
-                        revealed: false,
+                    std::array::from_fn(|_| {
+                        Some(Cell {
+                            card: draw.pop().expect("deal fits in deck"),
+                            face_up: false,
+                        })
                     })
                 })
             })
             .collect();
-        let discard = vec![draw.pop().expect("deck has a starter discard")];
-        Self {
-            grids,
-            draw,
-            discard,
-            completed_turns: 0,
-            turn: Turn::ChoosePile,
-        }
+        self.discard = vec![draw.pop().expect("deck has a starter discard")];
+        self.draw = draw;
+        self.round += 1;
+        self.starter = starter;
+        self.active = starter.unwrap_or(0);
+        self.final_turns = None;
+        self.step = Step::Setup;
     }
 
-    fn active_player(&self) -> usize {
-        self.completed_turns % self.grids.len()
+    fn next_round(&mut self) -> Result<(), Rejection> {
+        if !matches!(self.step, Step::Over) || self.finished() {
+            return Err(Rejection::WrongPhase);
+        }
+        let finisher = self.history.last().expect("a scored round").finisher_id;
+        self.deal(Some(finisher));
+        Ok(())
+    }
+
+    fn finished(&self) -> bool {
+        matches!(self.step, Step::Over) && self.totals.iter().any(|&total| total >= GAME_END_TOTAL)
+    }
+
+    fn held_card(&self) -> Option<(Card, Pile)> {
+        match self.step {
+            Step::Holding { card, source } => Some((card, source)),
+            _ => None,
+        }
     }
 
     fn phase(&self) -> PhaseView {
-        let active_player_id = self.active_player();
-        let lap = self.completed_turns / self.grids.len() + 1;
-        match &self.turn {
-            Turn::ChoosePile => PhaseView::ChoosePile {
-                active_player_id,
-                lap,
+        let round = self.round;
+        let active_player_id = self.active;
+        let final_turns = self.final_turns;
+        match self.step {
+            Step::Setup => PhaseView::Setup {
+                round,
+                waiting_for: (0..self.player_count())
+                    .filter(|&player| face_up_count(&self.layouts[player]) < SETUP_REVEALS)
+                    .collect(),
             },
-            Turn::PlaceCard(_) => PhaseView::PlaceCard {
+            Step::ChoosePile => PhaseView::ChoosePile {
+                round,
                 active_player_id,
-                lap,
+                final_turns,
             },
-            Turn::Finished(scores) => {
-                let min_score = scores.iter().map(|score| score.total).min();
-                let winners = scores
-                    .iter()
-                    .filter(|score| Some(score.total) == min_score)
-                    .map(|score| score.player_id)
-                    .collect();
+            Step::Holding { card, source } => PhaseView::PlaceCard {
+                round,
+                active_player_id,
+                final_turns,
+                source,
+                taken_card: (source == Pile::Discard).then_some(card),
+            },
+            Step::Over if self.finished() => {
+                let lowest = self.totals.iter().min();
                 PhaseView::Finished {
-                    scores: scores.clone(),
-                    winners,
+                    round,
+                    winners: (0..self.player_count())
+                        .filter(|&player| Some(&self.totals[player]) == lowest)
+                        .collect(),
                 }
             }
+            Step::Over => PhaseView::RoundOver {
+                round,
+                next_player_id: self.history.last().expect("a scored round").finisher_id,
+            },
         }
     }
 
-    fn grid_view(&self, player: usize) -> GridView {
-        let grid = &self.grids[player];
-        let finished = matches!(self.turn, Turn::Finished(_));
-        std::array::from_fn(|row| {
-            std::array::from_fn(|column| {
-                let cell = &grid[row][column];
-                (cell.revealed || finished).then_some(cell.card)
+    fn layout_view(&self, player: usize) -> LayoutView {
+        self.layouts[player].map(|row| {
+            row.map(|cell| match cell {
+                None => CellView::Removed,
+                Some(Cell { face_up: false, .. }) => CellView::Hidden,
+                Some(Cell { card, .. }) => CellView::Card(card),
             })
         })
     }
 
+    fn cell_mut(
+        &mut self,
+        player: usize,
+        row: usize,
+        column: usize,
+    ) -> Result<&mut Cell, Rejection> {
+        self.layouts[player]
+            .get_mut(row)
+            .and_then(|row| row.get_mut(column))
+            .ok_or(Rejection::InvalidPosition)?
+            .as_mut()
+            .ok_or(Rejection::RemovedPosition)
+    }
+
+    fn reveal_setup_card(
+        &mut self,
+        player: usize,
+        row: usize,
+        column: usize,
+    ) -> Result<(), Rejection> {
+        if !matches!(self.step, Step::Setup) {
+            return Err(Rejection::WrongPhase);
+        }
+        if face_up_count(&self.layouts[player]) >= SETUP_REVEALS {
+            return Err(Rejection::RevealLimit);
+        }
+        let cell = self.cell_mut(player, row, column)?;
+        if cell.face_up {
+            return Err(Rejection::OccupiedPosition);
+        }
+        cell.face_up = true;
+
+        if self
+            .layouts
+            .iter()
+            .all(|layout| face_up_count(layout) == SETUP_REVEALS)
+        {
+            self.active = self.starter.unwrap_or_else(|| self.highest_revealed_pair());
+            self.step = Step::ChoosePile;
+        }
+        Ok(())
+    }
+
+    /// The first round starts with the highest sum of revealed cards; ties are drawn at random.
+    fn highest_revealed_pair(&self) -> usize {
+        let sums: Vec<i32> = self.layouts.iter().map(face_up_sum).collect();
+        let highest = sums.iter().max().copied();
+        let tied: Vec<usize> = (0..sums.len())
+            .filter(|&player| Some(sums[player]) == highest)
+            .collect();
+        *tied.choose(&mut rand::rng()).expect("at least one player")
+    }
+
     fn choose_pile(&mut self, source: Pile) -> Result<(), Rejection> {
-        if !matches!(self.turn, Turn::ChoosePile) {
+        if !matches!(self.step, Step::ChoosePile) {
             return Err(Rejection::WrongPhase);
         }
         let card = match source {
@@ -390,37 +569,69 @@ impl Game {
             Pile::Discard => self.discard.pop(),
         }
         .ok_or(Rejection::EmptyPile)?;
-        self.turn = Turn::PlaceCard(card);
+        self.step = Step::Holding { card, source };
         Ok(())
     }
 
-    fn place_card(&mut self, player: usize, row: usize, column: usize) -> Result<(), Rejection> {
-        let Turn::PlaceCard(card) = self.turn else {
-            return Err(Rejection::WrongPhase);
-        };
-        if player != self.active_player() {
+    fn holding_for(&self, player: usize) -> Result<(Card, Pile), Rejection> {
+        let held = self.held_card().ok_or(Rejection::WrongPhase)?;
+        if player != self.active {
             return Err(Rejection::NotYourTurn);
         }
-        let cell = self.grids[player]
-            .get_mut(row)
-            .and_then(|row| row.get_mut(column))
-            .ok_or(Rejection::InvalidPosition)?;
-        if cell.revealed {
-            return Err(Rejection::OccupiedPosition);
-        }
-        self.discard.push(std::mem::replace(&mut cell.card, card));
-        cell.revealed = true;
-        self.completed_turns += 1;
+        Ok(held)
+    }
 
-        if self.completed_turns == LAPS * self.grids.len() {
-            self.turn = Turn::Finished(self.scores());
-        } else {
-            self.refill_draw_pile();
-            self.turn = Turn::ChoosePile;
-        }
+    /// Replace any card in the layout with the held card, face up.
+    fn exchange(&mut self, player: usize, row: usize, column: usize) -> Result<(), Rejection> {
+        let (card, _) = self.holding_for(player)?;
+        let cell = self.cell_mut(player, row, column)?;
+        let replaced = std::mem::replace(cell, Cell { card, face_up: true });
+        self.discard.push(replaced.card);
+        self.end_turn();
         Ok(())
     }
 
+    /// Discard a card drawn from the draw pile and reveal one hidden card instead.
+    fn reject(&mut self, player: usize, row: usize, column: usize) -> Result<(), Rejection> {
+        let (card, source) = self.holding_for(player)?;
+        if source == Pile::Discard {
+            return Err(Rejection::MustExchange);
+        }
+        let cell = self.cell_mut(player, row, column)?;
+        if cell.face_up {
+            return Err(Rejection::OccupiedPosition);
+        }
+        cell.face_up = true;
+        self.discard.push(card);
+        self.end_turn();
+        Ok(())
+    }
+
+    fn end_turn(&mut self) {
+        let player = self.active;
+        remove_matching_columns(&mut self.layouts[player], &mut self.discard);
+
+        match &mut self.final_turns {
+            Some(final_turns) => final_turns.remaining -= 1,
+            None if hidden_count(&self.layouts[player]) == 0 => {
+                self.final_turns = Some(FinalTurns {
+                    finisher_id: player,
+                    remaining: self.player_count() - 1,
+                });
+            }
+            None => {}
+        }
+        if self.final_turns.is_some_and(|final_turns| final_turns.remaining == 0) {
+            self.score_round();
+            return;
+        }
+
+        self.refill_draw_pile();
+        self.active = (player + 1) % self.player_count();
+        self.step = Step::ChoosePile;
+    }
+
+    /// Keep the top discard face up and shuffle the rest into a new draw pile.
     fn refill_draw_pile(&mut self) {
         if self.draw.is_empty() && self.discard.len() > 1 {
             let top = self.discard.pop().expect("discard has at least two cards");
@@ -430,23 +641,80 @@ impl Game {
         }
     }
 
-    fn scores(&self) -> Vec<Score> {
-        self.grids
+    fn score_round(&mut self) {
+        let finisher = self.final_turns.expect("the round has a finisher").finisher_id;
+        for layout in &mut self.layouts {
+            for cell in layout.iter_mut().flatten().flatten() {
+                cell.face_up = true;
+            }
+            remove_matching_columns(layout, &mut self.discard);
+        }
+
+        let sums: Vec<i32> = self.layouts.iter().map(face_up_sum).collect();
+        let doubled = sums[finisher] > 0
+            && (0..sums.len()).any(|player| player != finisher && sums[player] <= sums[finisher]);
+        let scores = sums
             .iter()
             .enumerate()
-            .map(|(player_id, grid)| {
-                let card_total: u16 = grid.iter().flatten().map(|cell| u16::from(cell.card)).sum();
-                let ascending_rows = grid
-                    .iter()
-                    .filter(|row| row.windows(2).all(|pair| pair[0].card < pair[1].card))
-                    .count() as u16;
-                Score {
+            .map(|(player_id, &card_total)| {
+                let doubled = doubled && player_id == finisher;
+                let score = if doubled { 2 * card_total } else { card_total };
+                self.totals[player_id] += score;
+                RoundScore {
                     player_id,
                     card_total,
-                    ascending_rows,
-                    total: card_total as i16 - 10 * ascending_rows as i16,
+                    doubled,
+                    score,
+                    total: self.totals[player_id],
                 }
             })
-            .collect()
+            .collect();
+        self.history.push(RoundResult {
+            round: self.round,
+            finisher_id: finisher,
+            scores,
+        });
+        self.step = Step::Over;
+    }
+}
+
+fn cells(layout: &Layout) -> impl Iterator<Item = &Cell> {
+    layout.iter().flatten().flatten()
+}
+
+fn face_up_count(layout: &Layout) -> usize {
+    cells(layout).filter(|cell| cell.face_up).count()
+}
+
+fn hidden_count(layout: &Layout) -> usize {
+    cells(layout).filter(|cell| !cell.face_up).count()
+}
+
+fn face_up_sum(layout: &Layout) -> i32 {
+    cells(layout)
+        .filter(|cell| cell.face_up)
+        .map(|cell| i32::from(cell.card))
+        .sum()
+}
+
+/// Discard every column whose three cards are face up and equal.
+/// The triplet lands on top of the discard pile, after any card the turn already discarded.
+fn remove_matching_columns(layout: &mut Layout, discard: &mut Vec<Card>) {
+    for column in 0..COLUMNS {
+        let cards: Option<Vec<Card>> = (0..ROWS)
+            .map(|row| {
+                layout[row][column]
+                    .filter(|cell| cell.face_up)
+                    .map(|cell| cell.card)
+            })
+            .collect();
+        if let Some(cards) = cards
+            && cards.windows(2).all(|pair| pair[0] == pair[1])
+        {
+            discard.extend(cards);
+            for row in layout.iter_mut() {
+                row[column] = None;
+            }
+        }
     }
 }

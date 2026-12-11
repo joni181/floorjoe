@@ -1,24 +1,34 @@
 export type Role = 'player' | 'pile';
 export type Viewer = { role: 'player'; player_id: number; is_host: boolean } | { role: 'pile' };
-export type Player = { id: number; name: string };
-export type Score = { player_id: number; card_total: number; ascending_rows: number; total: number };
-export type PlayPhase = { type: 'choose_pile' | 'place_card'; active_player_id: number; lap: number };
-export type Finished = { type: 'finished'; scores: Score[]; winners: number[] };
+/** A face-up card value, a face-down card, or a position whose column was removed. */
+export type CellView = number | 'hidden' | 'removed';
+export type Layout = CellView[][];
+export type Player = { id: number; name: string; total: number; layout: Layout | null };
+export type Source = 'draw' | 'discard';
+export type FinalTurns = { finisher_id: number; remaining: number };
+export type Setup = { type: 'setup'; round: number; waiting_for: number[] };
+export type ChoosePile = { type: 'choose_pile'; round: number; active_player_id: number; final_turns: FinalTurns | null };
+export type PlaceCard = Omit<ChoosePile, 'type'> & { type: 'place_card'; source: Source; taken_card: number | null };
+export type RoundOver = { type: 'round_over'; round: number; next_player_id: number };
+export type Finished = { type: 'finished'; round: number; winners: number[] };
+export type Phase = { type: 'lobby' } | Setup | ChoosePile | PlaceCard | RoundOver | Finished;
+export type RoundScore = { player_id: number; card_total: number; doubled: boolean; score: number; total: number };
+export type RoundResult = { round: number; finisher_id: number; scores: RoundScore[] };
 export type Snapshot = {
   room_code: string;
   revision: number;
   you: Viewer;
   players: Player[];
-  phase: { type: 'lobby' } | PlayPhase | Finished;
-  grid: (number | null)[][] | null;
+  phase: Phase;
   pending_card: number | null;
   piles: { draw_count: number; discard_top: number | null } | null;
+  rounds: RoundResult[];
 };
 
 export type Action =
-  | { type: 'start' | 'rematch' }
-  | { type: 'choose_pile'; source: 'draw' | 'discard' }
-  | { type: 'place_card'; row: number; column: number };
+  | { type: 'start' | 'next_round' | 'rematch' }
+  | { type: 'choose_pile'; source: Source }
+  | { type: 'reveal_card' | 'place_card' | 'reject_card'; row: number; column: number };
 
 export type Session = { room: string; token: string; pileToken?: string };
 export type LinkStatus = 'connecting' | 'live' | 'reconnecting' | 'expired';
