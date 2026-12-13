@@ -6,6 +6,8 @@ type Strings = {
   // Header
   home: string;
   menu: string;
+  showPiles: string;
+  pilesNeeded: string;
   room: string;
   switchScreen: string;
   language: string;
@@ -47,9 +49,14 @@ type Strings = {
   openCenter: string;
   tableOpen: string;
   centerPaired: string;
+  centerIsConnected: string;
   hostInvite: string;
   waitForHost: string;
   atTable: string;
+  arrangeSeats: string;
+  turnOrder: string;
+  moveUp: (name: string) => string;
+  moveDown: (name: string) => string;
   startGame: string;
   needTwo: string;
   closeLobby: string;
@@ -75,35 +82,22 @@ type Strings = {
   out: string;
   gone: string;
   points: string;
-  layoutMeta: (hidden: number, showing: string) => string;
-  pointsSoFar: (total: string) => string;
-  drawPileCount: (count: number) => string;
-  discard: string;
-  empty: string;
+  beforeYou: string;
+  afterYou: string;
+  allLayouts: string;
 
   // The turn
   round: (round: number) => string;
-  lastLap: string;
+  yourTotal: (total: string) => string;
   turnsLeft: (count: number) => string;
   youAreOut: (turns: string) => string;
   yourFinalTurn: string;
   isOut: (name: string, turns: string) => string;
-  setup: string;
-  ready: string;
-  revealedOf: (count: number) => string;
+  onHand: string;
   youDrew: string;
   youTook: string;
-  drawnCardChoice: string;
-  swapIn: string;
-  discardIt: string;
-  mustSwap: string;
-  yourPick: string;
-  pickHint: (top: string | null) => string;
-  isUp: (name: string) => string;
-  waitingForPile: string;
   drew: (name: string) => string;
   took: (name: string) => string;
-  pickingSpot: string;
   startsThisRound: (name: string) => string;
   highestPairStarts: string;
   revealTwo: string;
@@ -111,20 +105,16 @@ type Strings = {
   cardsRevealed: string;
   waitingFor: (names: string) => string;
   yourTurn: string;
-  turnOf: (name: string) => string;
   choosePile: string;
-  choosePileFor: (name: string) => string;
-  isChoosing: (name: string) => string;
-  rejectHint: string;
-  exchangeHint: string;
-  tookFromDiscard: (name: string, card: string) => string;
-  drewCard: (name: string, value: number, card: string) => string;
+  choosePileOnCenter: string;
+  swapOrDiscard: string;
+  mustSwap: string;
+  turnOneOver: string;
+  turnOf: (name: string) => string;
   centerPiles: string;
   drawPile: string;
-  cardsLeft: (count: number) => string;
   discardPile: string;
   emptyPile: string;
-  topCard: (card: string) => string;
 
   // Scores
   scorePad: string;
@@ -191,6 +181,8 @@ type Strings = {
 const en: Strings = {
   home: 'Floorjoe home',
   menu: 'Menu',
+  showPiles: 'Show the piles here',
+  pilesNeeded: 'Needed without a center screen',
   room: 'Room',
   switchScreen: 'Switch screen',
   language: 'Language',
@@ -230,9 +222,14 @@ const en: Strings = {
   openCenter: 'Open center',
   tableOpen: 'The table is open.',
   centerPaired: 'Paired. Keep this screen in the middle of the table.',
-  hostInvite: 'Invite your players and pair the center screen.',
+  centerIsConnected: 'The center screen is connected.',
+  hostInvite: 'Invite your players. A center screen in the middle of the table is optional.',
   waitForHost: 'Wait for the host to start the game.',
   atTable: 'At the table',
+  arrangeSeats: 'Turns follow this list. Put it in the order you sit around the table.',
+  turnOrder: 'Turns follow this list.',
+  moveUp: (name) => `Move ${name} up`,
+  moveDown: (name) => `Move ${name} down`,
   startGame: 'Start game',
   needTwo: 'At least two players are needed.',
   closeLobby: 'Close lobby',
@@ -257,34 +254,21 @@ const en: Strings = {
   out: 'Out',
   gone: 'Left',
   points: 'pts',
-  layoutMeta: (hidden, showing) => `${hidden} hidden · showing ${showing}`,
-  pointsSoFar: (total) => `${total} points so far`,
-  drawPileCount: (count) => `Draw pile: ${count} ${count === 1 ? 'card' : 'cards'}`,
-  discard: 'Discard',
-  empty: 'empty',
+  beforeYou: 'Before you',
+  afterYou: 'After you',
+  allLayouts: 'All layouts',
 
   round: (round) => `Round ${round}`,
-  lastLap: 'Last lap',
+  yourTotal: (total) => `Your total: ${total}`,
   turnsLeft: (count) => `${count} ${count === 1 ? 'turn' : 'turns'} left`,
   youAreOut: (turns) => `You’re out · ${turns}`,
   yourFinalTurn: 'Your final turn',
   isOut: (name, turns) => `${name} is out · ${turns}`,
-  setup: 'Setup',
-  ready: 'Ready',
-  revealedOf: (count) => `${count} of 2 cards turned over`,
+  onHand: 'In hand',
   youDrew: 'You drew',
   youTook: 'You took',
-  drawnCardChoice: 'What to do with the drawn card',
-  swapIn: 'Swap it in',
-  discardIt: 'Discard it',
-  mustSwap: 'A card from the discard pile must be swapped in.',
-  yourPick: 'Your pick',
-  pickHint: (top) => `Draw a card${top === null ? '' : `, or take the ${top} from the discard pile`}.`,
-  isUp: (name) => `${name} is up`,
-  waitingForPile: 'Waiting for a pile.',
   drew: (name) => `${name} drew`,
   took: (name) => `${name} took`,
-  pickingSpot: 'Picking a spot for it.',
   startsThisRound: (name) => `${name} starts this round.`,
   highestPairStarts: 'The highest pair starts.',
   revealTwo: 'Reveal two cards.',
@@ -292,20 +276,16 @@ const en: Strings = {
   cardsRevealed: 'Cards revealed.',
   waitingFor: (names) => `Waiting for ${names}.`,
   yourTurn: 'Your turn.',
+  choosePile: 'Take a card from a pile.',
+  choosePileOnCenter: 'Choose a pile on the center screen.',
+  swapOrDiscard: 'Swap it into your layout or discard it.',
+  mustSwap: 'Swap it into your layout.',
+  turnOneOver: 'Now turn over a face-down card.',
   turnOf: (name) => `${name}’s turn.`,
-  choosePile: 'Choose a pile on the center screen.',
-  choosePileFor: (name) => `Choose a pile for ${name}.`,
-  isChoosing: (name) => `${name} is choosing a pile.`,
-  rejectHint: 'Tap a face-down card to turn it over. The drawn card goes on the discard pile.',
-  exchangeHint: 'Tap any card in your layout to replace it. Face-down cards are swapped unseen.',
-  tookFromDiscard: (name, card) => `${name} took the ${card} from the discard pile.`,
-  drewCard: (name, value, card) => `${name} drew ${value === 8 || value === 11 ? 'an' : 'a'} ${card}.`,
   centerPiles: 'Center piles',
   drawPile: 'Draw pile',
-  cardsLeft: (count) => `${count} ${count === 1 ? 'card' : 'cards'} left`,
   discardPile: 'Discard pile',
   emptyPile: 'Empty',
-  topCard: (card) => `Top card: ${card}`,
 
   scorePad: 'Score pad',
   player: 'Player',
@@ -378,12 +358,15 @@ const en: Strings = {
     reveal_limit: 'You have already revealed two cards for this round.',
     must_exchange: 'A card taken from the discard pile must be exchanged into your layout.',
     empty_pile: 'The selected pile is empty.',
+    invalid_order: 'The players changed. Try again.',
   },
 };
 
 const de: Strings = {
   home: 'Floorjoe Startseite',
   menu: 'Menü',
+  showPiles: 'Stapel hier anzeigen',
+  pilesNeeded: 'Ohne Tischbildschirm nötig',
   room: 'Raum',
   switchScreen: 'Bildschirm wechseln',
   language: 'Sprache',
@@ -423,9 +406,14 @@ const de: Strings = {
   openCenter: 'Tisch öffnen',
   tableOpen: 'Der Tisch ist offen.',
   centerPaired: 'Gekoppelt. Lass diesen Bildschirm in der Tischmitte.',
-  hostInvite: 'Lade deine Mitspieler ein und kopple den Tischbildschirm.',
+  centerIsConnected: 'Der Tischbildschirm ist verbunden.',
+  hostInvite: 'Lade deine Mitspieler ein. Ein Bildschirm in der Tischmitte ist optional.',
   waitForHost: 'Warte, bis der Host das Spiel startet.',
   atTable: 'Am Tisch',
+  arrangeSeats: 'Gespielt wird in dieser Reihenfolge. Sortiere sie so, wie ihr am Tisch sitzt.',
+  turnOrder: 'Gespielt wird in dieser Reihenfolge.',
+  moveUp: (name) => `${name} nach oben`,
+  moveDown: (name) => `${name} nach unten`,
   startGame: 'Spiel starten',
   needTwo: 'Es werden mindestens zwei Spieler gebraucht.',
   closeLobby: 'Lobby schließen',
@@ -450,34 +438,21 @@ const de: Strings = {
   out: 'Raus',
   gone: 'Gegangen',
   points: 'Pkt.',
-  layoutMeta: (hidden, showing) => `${hidden} verdeckt · offen ${showing}`,
-  pointsSoFar: (total) => `Bisher ${total} Punkte`,
-  drawPileCount: (count) => `Nachziehstapel: ${count} ${count === 1 ? 'Karte' : 'Karten'}`,
-  discard: 'Ablage',
-  empty: 'leer',
+  beforeYou: 'Vor dir',
+  afterYou: 'Nach dir',
+  allLayouts: 'Alle Auslagen',
 
   round: (round) => `Runde ${round}`,
-  lastLap: 'Endspurt',
+  yourTotal: (total) => `Deine Punkte: ${total}`,
   turnsLeft: (count) => `noch ${count} ${count === 1 ? 'Zug' : 'Züge'}`,
   youAreOut: (turns) => `Du bist raus · ${turns}`,
   yourFinalTurn: 'Dein letzter Zug',
   isOut: (name, turns) => `${name} ist raus · ${turns}`,
-  setup: 'Vorbereitung',
-  ready: 'Bereit',
-  revealedOf: (count) => `${count} von 2 Karten aufgedeckt`,
+  onHand: 'Auf der Hand',
   youDrew: 'Gezogen',
   youTook: 'Genommen',
-  drawnCardChoice: 'Was mit der gezogenen Karte passiert',
-  swapIn: 'Eintauschen',
-  discardIt: 'Ablegen',
-  mustSwap: 'Eine Karte vom Ablagestapel muss eingetauscht werden.',
-  yourPick: 'Deine Wahl',
-  pickHint: (top) => top === null ? 'Zieh eine Karte.' : `Zieh eine Karte oder nimm die ${top} vom Ablagestapel.`,
-  isUp: (name) => `${name} ist dran`,
-  waitingForPile: 'Wartet auf einen Stapel.',
   drew: (name) => `${name} hat gezogen`,
   took: (name) => `${name} hat genommen`,
-  pickingSpot: 'Sucht einen Platz dafür.',
   startsThisRound: (name) => `${name} beginnt diese Runde.`,
   highestPairStarts: 'Das höchste Paar beginnt.',
   revealTwo: 'Deck zwei Karten auf.',
@@ -485,20 +460,16 @@ const de: Strings = {
   cardsRevealed: 'Karten aufgedeckt.',
   waitingFor: (names) => `Warte auf ${names}.`,
   yourTurn: 'Du bist dran.',
+  choosePile: 'Nimm eine Karte von einem Stapel.',
+  choosePileOnCenter: 'Wähle einen Stapel auf dem Tischbildschirm.',
+  swapOrDiscard: 'Tausche sie ein oder lege sie ab.',
+  mustSwap: 'Tausche sie in deine Auslage ein.',
+  turnOneOver: 'Deck jetzt eine verdeckte Karte auf.',
   turnOf: (name) => `${name} ist dran.`,
-  choosePile: 'Wähle einen Stapel auf dem Tischbildschirm.',
-  choosePileFor: (name) => `Wähle einen Stapel für ${name}.`,
-  isChoosing: (name) => `${name} wählt einen Stapel.`,
-  rejectHint: 'Tippe eine verdeckte Karte an, um sie aufzudecken. Die gezogene Karte kommt auf den Ablagestapel.',
-  exchangeHint: 'Tippe eine Karte deiner Auslage an, um sie zu ersetzen. Verdeckte Karten werden ungesehen getauscht.',
-  tookFromDiscard: (name, card) => `${name} hat die ${card} vom Ablagestapel genommen.`,
-  drewCard: (name, _value, card) => `${name} hat eine ${card} gezogen.`,
   centerPiles: 'Stapel in der Mitte',
   drawPile: 'Nachziehstapel',
-  cardsLeft: (count) => `noch ${count} ${count === 1 ? 'Karte' : 'Karten'}`,
   discardPile: 'Ablagestapel',
   emptyPile: 'Leer',
-  topCard: (card) => `Oben: ${card}`,
 
   scorePad: 'Punkteblock',
   player: 'Spieler',
@@ -571,6 +542,7 @@ const de: Strings = {
     reveal_limit: 'Du hast in dieser Runde schon zwei Karten aufgedeckt.',
     must_exchange: 'Eine Karte vom Ablagestapel muss in deine Auslage getauscht werden.',
     empty_pile: 'Der gewählte Stapel ist leer.',
+    invalid_order: 'Die Spieler haben sich geändert. Versuch es noch einmal.',
   },
 };
 

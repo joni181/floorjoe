@@ -345,16 +345,19 @@ async fn one_pile_request_wins_and_only_the_active_player_can_see_and_place_its_
     );
     let guest = guest["token"].as_str().unwrap().to_string();
     let mut guest_socket = server.connect(&lobby, &guest).await;
-    let mut pile_socket = server.connect(&lobby, &lobby.pile).await;
     next_snapshot(&mut guest_socket, 1).await;
-    next_snapshot(&mut pile_socket, 1).await;
+    let mut pile_socket = server.connect(&lobby, &lobby.pile).await;
+    // Everyone learns that the center screen is connected.
+    for socket in [&mut host_socket, &mut guest_socket, &mut pile_socket] {
+        assert_eq!(next_snapshot(socket, 2).await["center_connected"], true);
+    }
     server
-        .command(&lobby, &lobby.host, 1, json!({"type":"start"}))
+        .command(&lobby, &lobby.host, 2, json!({"type":"start"}))
         .await
         .expect(Status::OK);
-    let host = next_snapshot(&mut host_socket, 2).await;
-    let pile = next_snapshot(&mut pile_socket, 2).await;
-    next_snapshot(&mut guest_socket, 2).await;
+    let host = next_snapshot(&mut host_socket, 3).await;
+    let pile = next_snapshot(&mut pile_socket, 3).await;
+    next_snapshot(&mut guest_socket, 3).await;
     assert_eq!(
         host["phase"],
         json!({"type":"setup", "round":1, "waiting_for":[0, 1]})
@@ -368,21 +371,18 @@ async fn one_pile_request_wins_and_only_the_active_player_can_see_and_place_its_
     assert!(pile["piles"]["discard_top"].is_number());
 
     // Setup: only players reveal, two cards each, before anyone may take a card.
-    for (token, status, code) in [
-        (lobby.pile.as_str(), Status::CONFLICT, "wrong_phase"),
-        (lobby.host.as_str(), Status::FORBIDDEN, "wrong_role"),
-    ] {
+    for token in [&lobby.pile, &lobby.host] {
         server
             .command(
                 &lobby,
                 token,
-                2,
+                3,
                 json!({"type":"choose_pile", "source":"draw"}),
             )
             .await
-            .error(status, code);
+            .error(Status::CONFLICT, "wrong_phase");
     }
-    let mut current = 2;
+    let mut current = 3;
     for token in [&lobby.host, &guest] {
         for position in [(0, 0), (0, 1)] {
             let reply = server
@@ -425,9 +425,9 @@ async fn one_pile_request_wins_and_only_the_active_player_can_see_and_place_its_
 
     let take = json!({"type":"choose_pile", "source":"discard"});
     server
-        .command(&lobby, active_token, current, take.clone())
+        .command(&lobby, idle_token, current, take.clone())
         .await
-        .error(Status::FORBIDDEN, "wrong_role");
+        .error(Status::FORBIDDEN, "not_your_turn");
     let (a, b) = tokio::join!(
         server.command(&lobby, &lobby.pile, current, take.clone()),
         server.command(&lobby, &lobby.pile, current, take),
@@ -685,6 +685,126 @@ async fn players_can_leave_the_lobby_and_their_seats_are_renumbered() {
 }
 
 #[tokio::test]
+async fn the_host_orders_the_seats_and_stays_the_host() {
+    let server = Server::start().await;
+    let lobby = server.create().await;
+    let mut tokens = Vec::new();
+    for name in ["Ana", "Ben"] {
+        let session = server.join(&lobby, name).await.expect(Status::CREATED);
+        tokens.push(session["token"].as_str().unwrap().to_owned());
+    }
+    let ana = &tokens[0];
+    let order = |order: Value| json!({"type":"set_order", "order":order});
+
+    server
+        .command(&lobby, ana, 2, order(json!([1, 0, 2])))
+        .await
+        .error(Status::FORBIDDEN, "wrong_role");
+    for invalid in [json!([]), json!([0, 1]), json!([0, 1, 1]), json!([1, 2, 3])] {
+        server
+            .command(&lobby, &lobby.host, 2, order(invalid))
+            .await
+            .error(Status::BAD_REQUEST, "invalid_order");
+    }
+
+    let reply = server
+        .command(&lobby, &lobby.host, 2, order(json!([1, 2, 0])))
+        .await
+        .expect(Status::OK);
+    let names: Vec<_> = reply["players"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|player| player["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Ana", "Ben", "Host"]);
+    assert_eq!(
+        reply["you"],
+        json!({"role":"player", "player_id":2, "is_host":true})
+    );
+    assert_eq!(
+        server.snapshot(&lobby, ana).await["you"],
+        json!({"role":"player", "player_id":0, "is_host":false})
+    );
+
+    // The host keeps control when a player in front of them leaves.
+    server.leave(&lobby, ana).await.expect(Status::NO_CONTENT);
+    let started = server
+        .command(&lobby, &lobby.host, 4, json!({"type":"start"}))
+        .await
+        .expect(Status::OK);
+    assert_eq!(
+        started["you"],
+        json!({"role":"player", "player_id":1, "is_host":true})
+    );
+    server
+        .command(&lobby, &lobby.host, 5, order(json!([1, 0])))
+        .await
+        .error(Status::CONFLICT, "wrong_phase");
+}
+
+#[tokio::test]
+async fn the_active_player_can_choose_a_pile_without_a_center_screen() {
+    let server = Server::start().await;
+    let lobby = server.create().await;
+    let guest = server.join(&lobby, "Guest").await.expect(Status::CREATED);
+    let tokens = [lobby.host.as_str(), guest["token"].as_str().unwrap()];
+    let mut current = server
+        .command(&lobby, &lobby.host, 1, json!({"type":"start"}))
+        .await
+        .expect(Status::OK);
+    assert_eq!(current["center_connected"], false);
+    for token in tokens {
+        for position in [(0, 0), (0, 1)] {
+            current = server
+                .command(&lobby, token, revision(&current), place("reveal_card", position))
+                .await
+                .expect(Status::OK);
+        }
+    }
+    let active = current["phase"]["active_player_id"].as_u64().unwrap() as usize;
+    let draw = json!({"type":"choose_pile", "source":"draw"});
+    server
+        .command(&lobby, tokens[1 - active], revision(&current), draw.clone())
+        .await
+        .error(Status::FORBIDDEN, "not_your_turn");
+    current = server
+        .command(&lobby, tokens[active], revision(&current), draw.clone())
+        .await
+        .expect(Status::OK);
+    assert_eq!(current["phase"]["type"], "place_card");
+    assert_eq!(current["pending_card"], current["phase"]["card"]);
+    for token in tokens {
+        server
+            .command(&lobby, token, revision(&current), draw.clone())
+            .await
+            .error(Status::CONFLICT, "wrong_phase");
+    }
+}
+
+#[tokio::test]
+async fn players_learn_when_the_last_center_screen_is_gone() {
+    let server = Server::start().await;
+    let lobby = server.create().await;
+    let mut host_socket = server.connect(&lobby, &lobby.host).await;
+    assert_eq!(next_snapshot(&mut host_socket, 0).await["center_connected"], false);
+
+    let mut first = server.connect(&lobby, &lobby.pile).await;
+    assert_eq!(next_snapshot(&mut first, 1).await["center_connected"], true);
+    assert_eq!(next_snapshot(&mut host_socket, 1).await["center_connected"], true);
+
+    // Reloading the center screen replaces its connection without any visible change.
+    let mut second = server.connect(&lobby, &lobby.pile).await;
+    next_snapshot(&mut second, 1).await;
+    first.close(None).await.unwrap();
+    tokio::time::sleep(super::CENTER_GRACE * 4).await;
+    assert_eq!(server.snapshot(&lobby, &lobby.host).await["revision"], 1);
+
+    second.close(None).await.unwrap();
+    assert_eq!(next_snapshot(&mut host_socket, 2).await["center_connected"], false);
+}
+
+#[tokio::test]
 async fn players_can_leave_after_the_game_and_are_dropped_from_the_next_game() {
     let server = Server::start().await;
     let lobby = server.create().await;
@@ -775,9 +895,10 @@ async fn the_host_can_close_the_room_and_every_session_ends() {
     let guest = server.join(&lobby, "Guest").await.expect(Status::CREATED);
     let guest = guest["token"].as_str().unwrap();
     let mut guest_socket = server.connect(&lobby, guest).await;
-    let mut pile_socket = server.connect(&lobby, &lobby.pile).await;
     next_snapshot(&mut guest_socket, 1).await;
-    next_snapshot(&mut pile_socket, 1).await;
+    let mut pile_socket = server.connect(&lobby, &lobby.pile).await;
+    next_snapshot(&mut guest_socket, 2).await;
+    next_snapshot(&mut pile_socket, 2).await;
 
     for token in [guest, lobby.pile.as_str()] {
         server
@@ -818,8 +939,17 @@ async fn only_the_host_can_rematch_and_connected_devices_keep_their_sessions() {
     let guest = players.pop().unwrap();
     let revision = finished["revision"].as_u64().unwrap();
     let mut guest_socket = server.connect(&lobby, &guest).await;
+    next_snapshot(&mut guest_socket, revision).await;
     let mut pile_socket = server.connect(&lobby, &lobby.pile).await;
+    // The center screen connecting is the only change to the finished game.
+    let revision = revision + 1;
     let guest_finished = next_snapshot(&mut guest_socket, revision).await;
+    let finished = {
+        let mut expected = finished;
+        expected["revision"] = json!(revision);
+        expected["center_connected"] = json!(true);
+        expected
+    };
     assert_eq!(next_snapshot(&mut pile_socket, revision).await, finished);
 
     for token in [&guest, &lobby.pile] {

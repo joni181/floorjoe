@@ -11,6 +11,7 @@ const TIME = {
   land: 360,
   liftAt: 200,
   holdUntil: 1000,
+  showTaken: 1300,
   flyAway: 460,
   rejectFly: 460,
   clearPulse: 320,
@@ -33,14 +34,19 @@ export type Capture = {
   hand: DOMRect | null;
   draw: DOMRect | null;
   discard: DOMRect | null;
-  seats: Map<number, DOMRect>;
+  /** The lobby's rows, in turn order. */
+  roster: DOMRect[];
   screen: string | null;
 };
 
-const rectOf = (element: Element | null): DOMRect | null => element ? element.getBoundingClientRect() : null;
+/** An element's position, or `null` when this layout does not show it. */
+function rectOf(element: Element | null): DOMRect | null {
+  const rect = element?.getBoundingClientRect();
+  return rect?.width ? rect : null;
+}
 
-// Only the center screen shows the piles. A phone usually lies in front of its player with the
-// center screen beyond it, so on phones cards come from and leave through the top edge.
+// A device that does not show the piles usually lies in front of its player with the center screen
+// beyond it, so there cards come from and leave through the top edge.
 function drawTarget(root: Element): Element | null {
   return root.querySelector('.draw-pile .pile-stack');
 }
@@ -58,19 +64,15 @@ export function capture(root: Element): Capture {
   const slots = new Map<string, DOMRect[]>();
   for (const element of root.querySelectorAll<HTMLElement>('[data-slot]')) {
     const key = element.dataset.slot!;
-    slots.set(key, [...(slots.get(key) ?? []), element.getBoundingClientRect()]);
-  }
-  const seats = new Map<number, DOMRect>();
-  for (const seat of root.querySelectorAll<HTMLElement>('.seat[data-player]')) {
-    const grid = seat.querySelector('.mini-grid');
-    if (grid) seats.set(Number(seat.dataset.player), grid.getBoundingClientRect());
+    const rect = rectOf(element);
+    if (rect) slots.set(key, [...(slots.get(key) ?? []), rect]);
   }
   return {
     slots,
     hand: rectOf(root.querySelector('.hand-card')),
     draw: rectOf(drawTarget(root)),
     discard: rectOf(discardTarget(root)),
-    seats,
+    roster: [...root.querySelectorAll('.roster li')].map((row) => row.getBoundingClientRect()),
     screen: root.firstElementChild?.getAttribute('data-key') ?? null,
   };
 }
@@ -123,10 +125,10 @@ function conceal(element: Element, duration: number): void {
 }
 
 /** The offset that moves `from`'s center onto `to`'s center, and the scale that matches their widths. */
-function travel(from: DOMRect, to: DOMRect, cardTarget: boolean): { dx: number; dy: number; scale: number } {
+function travel(from: DOMRect, to: DOMRect): { dx: number; dy: number; scale: number } {
   const a = center(from);
   const b = center(to);
-  return { dx: b.x - a.x, dy: b.y - a.y, scale: cardTarget ? to.width / from.width : 0.35 };
+  return { dx: b.x - a.x, dy: b.y - a.y, scale: to.width / from.width };
 }
 
 function pop(element: Element, delay = 0): void {
@@ -192,13 +194,16 @@ function confetti(): void {
 }
 
 /**
- * On the center screen, keep showing the earlier discard-pile cards until the flying cards land.
+ * Keep showing the earlier discard-pile cards until the flying cards land.
  * The cover sits below the flying cards.
  */
 function coverDiscard(element: Element | null, segments: { value: number | null; until: number }[]): void {
   const [first, ...rest] = segments;
-  if (!element?.classList.contains('pile-stack') || !first || first.value === null) return;
-  const { element: cover } = ghost(element.getBoundingClientRect(), first.value);
+  const rect = rectOf(element);
+  if (!element || !rect || !first) return;
+  // An empty pile has no earlier card to show.
+  if (first.value === null) return conceal(element, first.until);
+  const { element: cover } = ghost(rect, first.value);
   cover.classList.add('ghost-flat');
   layer.prepend(cover);
   let at = first.until;
@@ -228,40 +233,69 @@ function viewerId(snapshot: Snapshot): number | null {
   return snapshot.you.role === 'player' ? snapshot.you.player_id : null;
 }
 
-/** A card taken from a pile travels to the hand panel, or to the active seat on the center screen. */
+/** A card taken from a pile travels to the hand slot. The center screen has none, so there it is shown and leaves. */
 function take(previous: Snapshot, next: Snapshot, before: Capture, root: Element): void {
   const phase = next.phase;
   if (phase.type !== 'place_card' || previous.phase.type !== 'choose_pile') return;
-  const hand = root.querySelector('.hand-card');
-  const targetRect = hand ? rectOf(hand) : seatRect(root, phase.active_player_id);
   const pile = phase.source === 'draw' ? before.draw : before.discard;
-  const start = pile ?? (targetRect ? offTop(targetRect.width) : null);
-  if (!start || !targetRect) return;
-
   // The held card is public, so a drawn card turns face up on every screen as it travels.
-  const shown = phase.card;
   const faceDown = phase.source === 'draw';
-  const { element, inner } = ghost(start, shown, faceDown);
-  const path = travel(start, targetRect, Boolean(hand));
+  const hand = root.querySelector('.hand-card');
+  const target = rectOf(hand);
+  if (!hand || !target) {
+    if (pile) showTaken(pile, phase.card, faceDown);
+    return;
+  }
+
+  const start = pile ?? offTop(target.width);
+  const { element, inner } = ghost(start, phase.card, faceDown);
+  const path = travel(start, target);
   const animation = element.animate(
     [
-      { transform: 'translate(0, 0) rotate(0deg) scale(1)', opacity: 1 },
-      { transform: `translate(${path.dx * 0.5}px, ${path.dy * 0.5 - 30}px) rotate(-6deg) scale(${(1 + path.scale) / 2 + 0.08})`, opacity: 1, offset: 0.5 },
-      { transform: `translate(${path.dx}px, ${path.dy}px) rotate(0deg) scale(${path.scale})`, opacity: hand ? 1 : 0 },
+      { transform: 'translate(0, 0) rotate(0deg) scale(1)' },
+      { transform: `translate(${path.dx * 0.5}px, ${path.dy * 0.5 - 30}px) rotate(-6deg) scale(${(1 + path.scale) / 2 + 0.08})`, offset: 0.5 },
+      { transform: `translate(${path.dx}px, ${path.dy}px) rotate(0deg) scale(${path.scale})` },
     ],
     { duration: TIME.take, easing: SMOOTH, fill: 'both' },
   );
-  if (hand) conceal(hand, TIME.take);
+  conceal(hand, TIME.take);
   if (faceDown) flip(inner, TIME.take * 0.45, TIME.take * 0.55);
   removeAfter(element, animation);
 }
 
-function seatRect(root: Element, player: number): DOMRect | null {
-  return rectOf(root.querySelector(`.seat[data-player="${player}"] .mini-grid`));
+function showTaken(pile: DOMRect, value: number, faceDown: boolean): void {
+  const { element, inner } = ghost(pile, value, faceDown);
+  element.classList.add('ghost-lifted');
+  if (faceDown) flip(inner, 80);
+  removeAfter(element, element.animate(
+    [
+      { transform: 'translateY(0) scale(1)', opacity: 1 },
+      { transform: 'translateY(-4%) scale(1.06)', opacity: 1, offset: 0.2 },
+      { transform: 'translateY(-4%) scale(1.06)', opacity: 1, offset: 0.75 },
+      { transform: 'translateY(-30%) scale(.8)', opacity: 0 },
+    ],
+    { duration: TIME.showTaken, easing: 'ease-in-out', fill: 'both' },
+  ));
 }
 
-/** Animate the turn that just finished: the swap or reveal, the discard, and any cleared columns. */
-function move(previous: Snapshot, next: Snapshot, before: Capture, root: Element): Set<string> {
+/** The player puts the drawn card on the discard pile, or takes it back, before turning over a card. */
+export function moveHeldCard(snapshot: Snapshot, toDiscard: boolean, before: Capture, root: Element): void {
+  const phase = snapshot.phase;
+  if (reducedMotion() || phase.type !== 'place_card') return;
+  const from = toDiscard ? before.hand : before.discard;
+  const target = toDiscard ? discardTarget(root) : root.querySelector('.hand-card');
+  const to = rectOf(target);
+  if (!from || !target || !to) return;
+  tossed(from, phase.card, to);
+  if (toDiscard) coverDiscard(target, [{ value: snapshot.piles?.discard_top ?? null, until: TIME.rejectFly }]);
+  else conceal(target, TIME.rejectFly);
+}
+
+/**
+ * Animate the turn that just finished: the swap or reveal, the discard, and any cleared columns.
+ * `discarded`: this player already saw the drawn card go to the discard pile.
+ */
+function move(previous: Snapshot, next: Snapshot, before: Capture, root: Element, discarded: boolean): Set<string> {
   const handled = new Set<string>();
   const last = next.last_move;
   if (!last || last.id === previous.last_move?.id) return handled;
@@ -272,52 +306,59 @@ function move(previous: Snapshot, next: Snapshot, before: Capture, root: Element
   }
 
   const discardElement = discardTarget(root);
-  const discardRect = rectOf(discardElement) ?? offTop();
-  const toCard = true;
+  const visibleDiscard = rectOf(discardElement);
+  const discardRect = visibleDiscard ?? before.discard ?? offTop();
   const cleared = last.removed_columns.some(({ column }) => column === last.column);
   const fromRects = before.slots.get(key) ?? [];
-  const sourceRect = before.hand ?? before.seats.get(last.player_id) ?? null;
   const exchange = last.kind === 'exchange';
-  const discardLands = exchange ? TIME.holdUntil + TIME.flyAway : TIME.rejectFly;
+  const discardLands = exchange && fromRects.length ? TIME.holdUntil + TIME.flyAway : discarded ? 0 : TIME.rejectFly;
 
   if (exchange) {
     // The replaced card lifts, turns face up if it was hidden, holds, then flies to the discard pile.
-    for (const rect of fromRects) outgoing(rect, last, discardRect, toCard);
+    for (const rect of fromRects) outgoing(rect, last, discardRect);
     for (const element of slotElements(root, key)) {
       if (before.hand) arrive(element, before.hand, last.shown, !cleared);
       else if (!cleared) pop(element, 120);
     }
   } else {
-    if (sourceRect && discardRect) rejected(sourceRect, last.discarded, discardRect, toCard);
+    if (before.hand && !discarded) tossed(before.hand, last.discarded, discardRect);
     if (!cleared) for (const element of slotElements(root, key)) flipInPlace(element, last.shown, 0);
+  }
+  // This screen does not show the player's layout, so the card comes in from the edge.
+  if (visibleDiscard && !fromRects.length && (exchange || !before.hand)) {
+    tossed(offTop(visibleDiscard.width), last.discarded, visibleDiscard);
   }
 
   let landed = discardLands;
   last.removed_columns.forEach((removed, index) => {
-    landed = clearColumn(before, last, removed, index, discardRect, toCard, exchange, Boolean(before.hand));
+    landed = clearColumn(before, last, removed, index, discardRect, exchange, Boolean(before.hand));
+    if (!landed) {
+      landed = discardLands + (index + 1) * TIME.rejectFly;
+      if (visibleDiscard) tossed(offTop(visibleDiscard.width), removed.card, visibleDiscard, landed - TIME.rejectFly);
+    }
   });
   if (last.removed_columns.length && viewerId(next) === last.player_id) vibrate([18, 40, 18]);
 
   coverDiscard(discardElement, [
-    { value: previous.piles?.discard_top ?? null, until: discardLands },
+    ...(discardLands ? [{ value: previous.piles?.discard_top ?? null, until: discardLands }] : []),
     ...(last.removed_columns.length ? [{ value: last.discarded, until: landed }] : []),
   ]);
   return handled;
 }
 
-function outgoing(rect: DOMRect, last: LastMove, target: DOMRect | null, toCard: boolean): void {
+function outgoing(rect: DOMRect, last: LastMove, target: DOMRect): void {
   const total = TIME.holdUntil + TIME.flyAway;
   const small = rect.width < 90;
   const lift = small ? 1.7 : 1.12;
   const { element, inner } = ghost(rect, last.discarded, last.discarded_was_hidden);
   element.classList.add('ghost-lifted');
-  const away = target ? travel(rect, target, toCard) : { dx: 0, dy: -window.innerHeight, scale: 0.6 };
+  const away = travel(rect, target);
   const animation = element.animate(
     [
       { transform: 'translate(0, 0) rotate(0deg) scale(1)', opacity: 1 },
       { transform: `translate(0, -26%) rotate(-4deg) scale(${lift})`, opacity: 1, offset: TIME.liftAt / total },
       { transform: `translate(0, -26%) rotate(3deg) scale(${lift})`, opacity: 1, offset: TIME.holdUntil / total },
-      { transform: `translate(${away.dx}px, ${away.dy}px) rotate(14deg) scale(${away.scale})`, opacity: toCard ? 1 : 0 },
+      { transform: `translate(${away.dx}px, ${away.dy}px) rotate(14deg) scale(${away.scale})`, opacity: 1 },
     ],
     { duration: total, easing: 'ease-in-out', fill: 'both' },
   );
@@ -330,7 +371,7 @@ function arrive(element: HTMLElement, from: DOMRect, value: number, settle: bool
   const rect = element.getBoundingClientRect();
   if (!rect.width) return;
   const { element: copy } = ghost(from, value);
-  const path = travel(from, rect, true);
+  const path = travel(from, rect);
   conceal(element, TIME.land);
   const animation = copy.animate(
     [
@@ -347,25 +388,28 @@ function arrive(element: HTMLElement, from: DOMRect, value: number, settle: bool
   );
 }
 
-function rejected(from: DOMRect, value: number, target: DOMRect, toCard: boolean): void {
-  const start = from.width > 140 ? new DOMRect(from.left + from.width / 2 - 45, from.top + from.height / 2 - 56, 90, 112) : from;
-  const { element } = ghost(start, value);
-  const path = travel(start, target, toCard);
+/** A card tossed onto a pile, or picked back up from it. */
+function tossed(from: DOMRect, value: number, target: DOMRect, delay = 0): void {
+  const { element } = ghost(from, value);
+  const path = travel(from, target);
   const animation = element.animate(
     [
-      { transform: 'translate(0, 0) rotate(0deg) scale(1)', opacity: 1 },
-      { transform: `translate(${path.dx * 0.4}px, ${path.dy * 0.4 - 40}px) rotate(-12deg) scale(${Math.max(path.scale, 1) * 1.05})`, opacity: 1, offset: 0.4 },
-      { transform: `translate(${path.dx}px, ${path.dy}px) rotate(10deg) scale(${path.scale})`, opacity: toCard ? 1 : 0 },
+      { transform: 'translate(0, 0) rotate(0deg) scale(1)' },
+      { transform: `translate(${path.dx * 0.4}px, ${path.dy * 0.4 - 40}px) rotate(-12deg) scale(${Math.max(path.scale, 1) * 1.05})`, offset: 0.4 },
+      { transform: `translate(${path.dx}px, ${path.dy}px) rotate(0deg) scale(${path.scale})` },
     ],
-    { duration: TIME.rejectFly, easing: SMOOTH, fill: 'both' },
+    { delay, duration: TIME.rejectFly, easing: SMOOTH, fill: 'both' },
   );
   removeAfter(element, animation);
 }
 
-/** A matching column glows, bursts, and flies to the discard pile after the move's own discard. */
+/**
+ * A matching column glows, bursts, and flies to the discard pile after the move's own discard.
+ * Returns when it lands, or 0 when this screen does not show the column.
+ */
 function clearColumn(
   before: Capture, last: LastMove, removed: { column: number; card: number }, index: number,
-  target: DOMRect | null, toCard: boolean, exchange: boolean, fromHand: boolean,
+  target: DOMRect, exchange: boolean, fromHand: boolean,
 ): number {
   const pulseAt = exchange ? TIME.land + 140 : TIME.flip;
   const flyAt = (exchange ? TIME.holdUntil + TIME.flyAway : TIME.flip + TIME.clearPulse) + index * 3 * TIME.clearStagger;
@@ -380,7 +424,7 @@ function clearColumn(
       const flyStart = Math.max(pulseEnd + 2, flyAt + row * TIME.clearStagger);
       const total = flyStart + TIME.flyAway;
       landed = Math.max(landed, total);
-      const path = target ? travel(rect, target, toCard) : { dx: 0, dy: -window.innerHeight, scale: 0.5 };
+      const path = travel(rect, target);
       const at = (time: number) => time / total;
       const { element, inner } = ghost(rect, removed.card, isMove && !exchange);
       if (isMove && !exchange) flip(inner, 0);
@@ -393,7 +437,7 @@ function clearColumn(
           { offset: at(pulseAt + TIME.clearPulse / 2 + 1), transform: 'scale(1.16)', opacity: 1, filter: 'brightness(1.3)' },
           { offset: at(pulseEnd + 1), transform: 'scale(1.04)', opacity: 1, filter: 'brightness(1.1)' },
           { offset: at(flyStart), transform: 'translate(0, 0) rotate(0deg) scale(1.04)', opacity: 1, filter: 'brightness(1.1)' },
-          { offset: 1, transform: `translate(${path.dx}px, ${path.dy}px) rotate(-10deg) scale(${path.scale})`, opacity: toCard ? 1 : 0, filter: 'brightness(1)' },
+          { offset: 1, transform: `translate(${path.dx}px, ${path.dy}px) rotate(-10deg) scale(${path.scale})`, opacity: 1, filter: 'brightness(1)' },
         ],
         { duration: total, easing: 'ease-in-out', fill: 'both' },
       );
@@ -450,10 +494,6 @@ function slamTitle(root: Element): void {
       { transform: 'scale(1)', opacity: 1, letterSpacing: '-.025em' },
     ],
     { duration: TIME.titleSlam, easing: SPRING },
-  );
-  root.querySelector('.hand')?.animate(
-    [{ boxShadow: '0 0 0 0 #e7fa64cc' }, { boxShadow: '0 0 0 14px #e7fa6400' }],
-    { duration: 700, easing: 'ease-out', iterations: 2 },
   );
 }
 
@@ -516,7 +556,7 @@ function results(previous: Snapshot, next: Snapshot, root: Element): void {
 }
 
 /** Animate the change from `previous` to `next`, after the screen already shows `next`. */
-export function play(previous: Snapshot, next: Snapshot, before: Capture, root: Element): void {
+export function play(previous: Snapshot, next: Snapshot, before: Capture, root: Element, discarded: boolean): void {
   if (reducedMotion() || previous.room_code !== next.room_code) return;
   const screen = root.firstElementChild?.getAttribute('data-key') ?? null;
   const newScreen = screen !== before.screen;
@@ -529,7 +569,7 @@ export function play(previous: Snapshot, next: Snapshot, before: Capture, root: 
   }
 
   take(previous, next, before, root);
-  const handled = move(previous, next, before, root);
+  const handled = move(previous, next, before, root, discarded);
   reveals(previous, next, root, handled);
 
   if (next.phase.type === 'round_over' || next.phase.type === 'finished') {
@@ -563,8 +603,21 @@ export function play(previous: Snapshot, next: Snapshot, before: Capture, root: 
     );
   }
 
-  if (next.phase.type === 'lobby' && previous.phase.type === 'lobby' && next.players.length > previous.players.length) {
-    const entries = root.querySelectorAll('.roster li');
-    for (const entry of [...entries].slice(previous.players.length)) pop(entry);
+  if (next.phase.type === 'lobby' && previous.phase.type === 'lobby') {
+    const rows = [...root.querySelectorAll('.roster li')];
+    if (rows.length > previous.players.length) for (const row of rows.slice(previous.players.length)) pop(row);
+    else if (rows.length === previous.players.length) reorder(previous, next, before, rows);
   }
+}
+
+/** Players who changed seats in the lobby slide to their new row. */
+function reorder(previous: Snapshot, next: Snapshot, before: Capture, rows: Element[]): void {
+  rows.forEach((row, index) => {
+    const name = next.players[index]?.name;
+    if (name === previous.players[index]?.name) return;
+    const from = before.roster[previous.players.findIndex((player) => player.name === name)];
+    if (!from) return;
+    const offset = from.top - row.getBoundingClientRect().top;
+    row.animate([{ transform: `translateY(${offset}px)` }, { transform: 'translateY(0)' }], { duration: 240, easing: SMOOTH });
+  });
 }

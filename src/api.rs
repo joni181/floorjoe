@@ -10,7 +10,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rand::prelude::IndexedRandom;
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, interval_at, timeout};
+use tokio::sync::watch;
+use tokio::time::{Instant, interval_at, sleep, timeout};
 use uuid::Uuid;
 
 use crate::room::{Command, Rejection, Room, Session, Snapshot};
@@ -150,6 +151,9 @@ async fn events(
 /// Close code for a socket whose session no longer exists.
 const SESSION_ENDED: u16 = 4000;
 
+/// How long a center screen may be gone before players get the piles on their own devices.
+const CENTER_GRACE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 8_000 });
+
 #[derive(Deserialize)]
 struct Subscribe {
     token: Uuid,
@@ -160,17 +164,49 @@ async fn subscribe(mut socket: WebSocket, room: SharedRoom) {
         reject_subscription(&mut socket).await;
         return;
     };
-    let subscription = room.lock().expect("room lock poisoned").subscribe(token);
-    let Ok((snapshot, mut changes)) = subscription else {
+    let subscription = {
+        let mut room = room.lock().expect("room lock poisoned");
+        match room.snapshot(token) {
+            Ok(snapshot) => {
+                let is_center = snapshot.is_for_center();
+                if is_center {
+                    room.center_connected();
+                }
+                room.subscribe(token)
+                    .map(|(snapshot, changes)| (snapshot, changes, is_center))
+            }
+            Err(rejection) => Err(rejection),
+        }
+    };
+    let Ok((snapshot, changes, is_center)) = subscription else {
         reject_subscription(&mut socket).await;
         return;
     };
+    stream_snapshots(socket, &room, token, snapshot, changes).await;
+    if is_center {
+        sleep(CENTER_GRACE).await;
+        room.lock()
+            .expect("room lock poisoned")
+            .center_disconnected();
+    }
+}
+
+/// Sends a snapshot after every change until the socket closes or the session ends.
+async fn stream_snapshots(
+    mut socket: WebSocket,
+    room: &SharedRoom,
+    token: Uuid,
+    snapshot: Snapshot,
+    mut changes: watch::Receiver<u64>,
+) {
     if send_snapshot(&mut socket, &snapshot).await.is_err() {
         return;
     }
 
     let interval = Duration::from_secs(25);
     let mut heartbeat = interval_at(Instant::now() + interval, interval);
+    // A sleeping device never closes its socket, so a missing pong also ends the connection.
+    let mut answered = true;
     loop {
         tokio::select! {
             result = changes.changed() => {
@@ -196,12 +232,15 @@ async fn subscribe(mut socket: WebSocket, room: SharedRoom) {
                 }
             }
             _ = heartbeat.tick() => {
+                if !std::mem::replace(&mut answered, false) {
+                    return;
+                }
                 if send_message(&mut socket, Message::Ping(Default::default())).await.is_err() {
                     return;
                 }
             }
             incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => answered = true,
                 Some(Ok(Message::Text(_) | Message::Binary(_))) => {
                     let _ = send_message(&mut socket, Message::Close(Some(CloseFrame {
                         code: close_code::POLICY,
@@ -359,6 +398,11 @@ impl IntoResponse for Rejection {
                 Status::CONFLICT,
                 "empty_pile",
                 "The selected pile is empty.",
+            ),
+            Self::InvalidOrder => (
+                Status::BAD_REQUEST,
+                "invalid_order",
+                "The order must list every player exactly once.",
             ),
         };
         let mut response = (status, Json(ErrorBody { error, message })).into_response();

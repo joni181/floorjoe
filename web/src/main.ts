@@ -7,14 +7,14 @@ import qrcode from 'qrcode-generator';
 import {
   closeRoom, command, connectRoom, createRoom, getRoom, joinRoom, leaveRoom, loadSession, RequestError, saveSession,
   validCode, validToken,
-  type Action, type LinkStatus, type Role, type Session, type Snapshot,
+  type Action, type LinkStatus, type Role, type Session, type Snapshot, type Source,
 } from './api';
-import { capture, play as animate } from './effects';
+import { capture, moveHeldCard, play as animate } from './effects';
 import { errorMessage, setLang, t, type Lang } from './i18n';
 import { morph } from './morph';
 import {
   connectionScreen, header, landing, pileEntry, playerEntry, roomView,
-  type Dialog, type Draft, type EntryMode, type InviteKind, type Menu, type PlaceMode,
+  type Dialog, type Draft, type EntryMode, type HeaderState, type InviteKind, type Menu,
 } from './views';
 
 const top = document.querySelector<HTMLElement>('#top')!;
@@ -27,12 +27,15 @@ const draft: Draft = { name: '', room: validCode(initialRoom) ? initialRoom : ''
 
 let mode: EntryMode = draft.room ? 'join' : 'host';
 let inviteKind: InviteKind = 'players';
-let placeMode: PlaceMode = 'exchange';
+/** This player put the drawn card on the discard pile. The server hears about it with the card they turn over. */
+let discarding = false;
+/** Show the piles on this device even though a center screen is connected. */
+let wantsPiles = loadPilesChoice();
 /** The open confirmation popup and when it opened. */
 let dialog: { kind: NonNullable<Dialog>['kind']; openedAt: number } | null = null;
 let dialogTimer: number | undefined;
 /** The confirm button stays disabled this long so a stray tap cannot end the game or close the lobby. */
-const CONFIRM_DELAY = { end: 3_000, close: 2_000, pair: 0 };
+const CONFIRM_DELAY = { end: 3_000, close: 2_000, pair: 0, seats: 0 };
 let menu: Menu = null;
 let session: Session | null = null;
 let snapshot: Snapshot | null = null;
@@ -71,11 +74,25 @@ function drawCodes(): void {
   }
 }
 
+function loadPilesChoice(): boolean {
+  try { return localStorage.getItem('floorjoe:piles') === 'on'; } catch { return false; }
+}
+
+function savePilesChoice(): void {
+  try { localStorage.setItem('floorjoe:piles', wantsPiles ? 'on' : 'off'); } catch { /* The choice lasts for this visit. */ }
+}
+
+function pilesState(): HeaderState['piles'] {
+  if (!snapshot || role !== 'player') return null;
+  return !snapshot.center_connected ? 'needed' : wantsPiles ? 'on' : 'off';
+}
+
 function focusSelector(): string | null {
   const active = document.activeElement;
   if (!(active instanceof HTMLElement) || !screen.contains(active)) return null;
   if (active instanceof HTMLInputElement && active.name) return `[name="${active.name}"]`;
-  const { action, row, column } = active.dataset;
+  const { action, row, column, player } = active.dataset;
+  if (player) return `[data-action="${action}"][data-player="${player}"]`;
   if (action === 'cell') return `[data-action="cell"][data-row="${row}"][data-column="${column}"]`;
   return action ? `[data-action="${action}"]` : null;
 }
@@ -84,7 +101,7 @@ function focusSelector(): string | null {
  * Show the current state. The screen is patched in place so that nothing flashes or jumps.
  * Pass the snapshot that was showing before to animate the change from it.
  */
-function render(previous?: Snapshot | null): void {
+function render(previous?: Snapshot | null, discarded = false): void {
   const selection = focusSelector();
   const seated = Boolean(session && snapshot && status !== 'expired');
   const inGame = seated && snapshot!.phase.type !== 'lobby';
@@ -97,13 +114,19 @@ function render(previous?: Snapshot | null): void {
     menu,
     canEnd: inGame && isHost() && snapshot!.phase.type !== 'finished',
     canPair: inGame && isHost() && Boolean(session?.pileToken),
+    piles: inGame ? pilesState() : null,
   }));
   let html: string;
   if (!role) html = landing();
   else if (!session) html = role === 'player' ? playerEntry(mode, draft, busy) : pileEntry(draft, busy);
   else if (!snapshot || status === 'expired') html = connectionScreen(status);
   // A pending request does not disable the table: `play` ignores taps until it settles.
-  else html = roomView(snapshot, session, inviteKind, status === 'live', placeMode, dialogState());
+  else {
+    html = roomView(snapshot, session, inviteKind, {
+      enabled: status === 'live', discarding, showPiles: pilesState() !== 'off',
+    }, dialogState());
+  }
+  setStage(inGame && snapshot!.phase.type !== 'round_over' && snapshot!.phase.type !== 'finished');
 
   const before = previous && snapshot ? capture(screen) : null;
   morph(screen, html);
@@ -114,7 +137,19 @@ function render(previous?: Snapshot | null): void {
   }
   drawCodes();
   fitTitles();
-  if (before && previous && snapshot) animate(previous, snapshot, before, screen);
+  if (before && previous && snapshot) animate(previous, snapshot, before, screen, discarded);
+}
+
+/** During play the page is a fixed table that never scrolls. It changes color while this player is up. */
+function setStage(inPlay: boolean): void {
+  const phase = snapshot?.phase;
+  const mine = inPlay && snapshot!.you.role === 'player' && (phase?.type === 'choose_pile' || phase?.type === 'place_card')
+    && phase.active_player_id === snapshot!.you.player_id;
+  const root = document.documentElement;
+  root.dataset.view = inPlay ? 'play' : 'page';
+  root.dataset.turn = mine ? 'mine' : 'other';
+  const color = getComputedStyle(root).getPropertyValue('--table').trim();
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', color);
 }
 
 /**
@@ -150,21 +185,23 @@ function receive(current: Snapshot): void {
     render();
     return;
   }
-  // A drawn card starts each turn in exchange mode.
+  // A card only stays on the discard pile until its player's move is complete.
   const phase = current.phase;
   const before = snapshot?.phase;
   const sameTurn = phase.type === 'place_card' && before?.type === 'place_card'
     && before.round === phase.round && before.active_player_id === phase.active_player_id;
-  if (!sameTurn) placeMode = 'exchange';
+  const discarded = discarding;
+  if (!sameTurn) discarding = false;
   const previous = snapshot;
   snapshot = current;
   // A confirmation only makes sense in the phase it was opened in.
   const stillValid = dialog?.kind === 'end' ? phase.type !== 'lobby' && phase.type !== 'finished'
+    : dialog?.kind === 'seats' ? phase.type === 'setup' || phase.type === 'choose_pile' || phase.type === 'place_card'
     // In the lobby the pairing link is already on the screen.
     : dialog?.kind === 'pair' ? phase.type !== 'lobby'
     : phase.type === 'lobby';
   if (dialog && !stillValid) closeDialog(false);
-  render(previous);
+  render(previous, discarded);
 }
 
 function dialogState(): Dialog {
@@ -192,7 +229,8 @@ function closeDialog(rerender = true): void {
   clearInterval(dialogTimer);
   if (!rerender) return;
   render();
-  const opener = kind === 'close' ? screen.querySelector<HTMLElement>('[data-action="close-lobby"]') : top.querySelector<HTMLElement>('[data-action="menu"]');
+  const opener = kind === 'close' ? screen.querySelector<HTMLElement>('[data-action="close-lobby"]') : kind === 'seats' ? screen.querySelector<HTMLElement>('[data-action="seats-open"]')
+    : top.querySelector<HTMLElement>('[data-action="menu"]');
   opener?.focus();
 }
 
@@ -201,8 +239,30 @@ function cellAction(row: number, column: number): Action | null {
   const phase = snapshot?.phase;
   if (phase?.type === 'setup') return { type: 'reveal_card', row, column };
   if (phase?.type !== 'place_card') return null;
-  const rejecting = phase.source === 'draw' && placeMode === 'reject';
-  return { type: rejecting ? 'reject_card' : 'place_card', row, column };
+  return { type: discarding ? 'reject_card' : 'place_card', row, column };
+}
+
+/** Tapping a pile takes a card from it. While holding a drawn card, the discard pile takes that card instead. */
+function pileAction(source: Source): void {
+  if (snapshot?.phase.type !== 'place_card') return void play({ type: 'choose_pile', source });
+  if (source !== 'discard' || busy) return;
+  const before = capture(screen);
+  discarding = !discarding;
+  render();
+  moveHeldCard(snapshot, discarding, before, screen);
+}
+
+/** The host moves a player one seat up or down in the lobby. */
+async function movePlayer(id: number, step: -1 | 1): Promise<void> {
+  const order = snapshot?.players.map((player) => player.id) ?? [];
+  if (!(id in order) || !(id + step in order)) return;
+  order[id] = id + step;
+  order[id + step] = id;
+  await play({ type: 'set_order', order });
+  // Keep the focus on the player who moved, so they can be moved again.
+  const row = `[data-player="${id + step}"]:not(:disabled)`;
+  (screen.querySelector<HTMLElement>(`.move-${step < 0 ? 'up' : 'down'}${row}`) ?? screen.querySelector<HTMLElement>(`.move${row}`))
+    ?.focus({ preventScroll: true });
 }
 
 function attach(newSession: Session): void {
@@ -238,6 +298,7 @@ function clearSeat(): void {
   draft.pairing = '';
   menu = null;
   dialog = null;
+  discarding = false;
   clearInterval(dialogTimer);
   history.replaceState(null, '', location.pathname);
   showNotice();
@@ -451,10 +512,15 @@ document.addEventListener('click', (event) => {
       closeDialog(false);
       return void (kind === 'end' ? play({ type: 'end_game' }) : closeTable());
     }
-    case 'draw': case 'discard': return void play({ type: 'choose_pile', source: action });
-    case 'mode-exchange': case 'mode-reject':
-      placeMode = action === 'mode-reject' ? 'reject' : 'exchange';
+    case 'seats-open': return openDialog('seats');
+    case 'toggle-piles':
+      wantsPiles = !wantsPiles;
+      savePilesChoice();
+      menu = null;
       return render();
+    case 'move-up': return void movePlayer(Number(target.dataset.player), -1);
+    case 'move-down': return void movePlayer(Number(target.dataset.player), 1);
+    case 'draw': case 'discard': return pileAction(action);
     case 'cell': {
       const move = cellAction(Number(row), Number(column));
       return void (move && play(move));
@@ -472,6 +538,9 @@ document.addEventListener('keydown', (event) => {
 });
 
 window.addEventListener('resize', fitTitles);
+
+// Safari ignores the viewport's zoom limits, so a pinch is also stopped here.
+document.addEventListener('gesturestart', (event) => event.preventDefault());
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') connection?.retry();

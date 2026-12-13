@@ -41,10 +41,14 @@ export type Snapshot = {
   piles: { draw_count: number; discard_top: number | null } | null;
   rounds: RoundResult[];
   last_move: LastMove | null;
+  /** Without a center screen, players pick piles on their own devices. */
+  center_connected: boolean;
 };
 
 export type Action =
   | { type: 'start' | 'next_round' | 'end_game' | 'rematch' | 'back_to_lobby' }
+  /** The players' current IDs in their new order. */
+  | { type: 'set_order'; order: number[] }
   | { type: 'choose_pile'; source: Source }
   | { type: 'reveal_card' | 'place_card' | 'reject_card'; row: number; column: number };
 

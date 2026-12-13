@@ -1,6 +1,6 @@
 # Floorjoe
 
-Floorjoe is a digital grid card game for 2–8 players. The Rust server owns the decks, grids, turn order, and scores. Each player uses their own device and the center device has one shared session for the draw and discard piles.
+Floorjoe is a digital grid card game for 2–8 players. The Rust server owns the decks, grids, turn order, and scores. Each player uses their own device. A center device in the middle of the table can show the draw and discard piles; without one, players use the piles on their own devices.
 
 ## Play on your devices
 
@@ -11,10 +11,12 @@ docker run --rm -p 8080:8080 floorjoe-server
 
 On the server computer, open `http://localhost:8080`. On other devices connected to the same network, open the server's LAN address, for example `http://192.168.1.20:8080`. Use the LAN address on the host's device as well so its invite and pairing links work on the other devices.
 
-1. On a player device, create a room. Invite the other players with the room code or player link. Players can leave the lobby before the game starts or once it has ended, and the host can close it for everyone.
-2. On the center device, open the private pairing link from the host's lobby. Keep the center screen where all players can reach it. If the game started without one, the host can show the pairing link again from the menu in the header.
+1. On a player device, create a room. Invite the other players with the room code or player link. Players can leave the lobby before the game starts or once it has ended, and the host can close it for everyone. Turns follow the list of players, so the host can use the arrows to put it in the order everyone sits.
+2. If you want a center screen, open the private pairing link from the host's lobby on that device. Keep the center screen where all players can reach it. If the game started without one, the host can show the pairing link again from the menu in the header.
 3. When everyone has joined, the host starts the game. Each player turns over two cards on their own screen.
-4. On each turn, choose a pile on the center screen. The active player then swaps the card into their layout, or discards a drawn card and turns over a face-down card.
+4. On each turn, choose a pile on the center screen or on the active player's device. That player then taps a card in their layout to swap it, or taps the discard pile to discard a drawn card and turns over a face-down card.
+
+   While a center screen is connected, each player can turn on **Show the piles here** in the menu. Without one, the piles are always on the players' devices.
 5. After each round's scores appear, the host deals the next round. The host can also end the game early from the menu in the header. When the game ends, the host can start a rematch with the same players and center device, or reopen the lobby so new players can join.
 
 For Home Screen installation on iPhone or iPad, serve the app from an HTTPS address trusted by the devices. Forward both HTTP and WebSocket traffic to the same server when using an HTTPS reverse proxy. In Safari, use **Share → Add to Home Screen** and turn on **Open as Web App** when offered. The game needs a live connection to the server during play. [Apple's iPhone guide](https://support.apple.com/en-tj/guide/iphone/iphea86e5236/ios) · [Apple's iPad guide](https://support.apple.com/en-ke/guide/ipad/ipad8f1f7a29/ipados) · [Browser secure contexts](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)
@@ -92,7 +94,7 @@ docker run --rm floorjoe-build cargo test --locked
 [docs/game rules.md](docs/game%20rules.md) has the complete rules. The server enforces them as written.
 
 - The deck has 150 cards from −2 to 12. Everyone gets twelve face-down cards in four columns of three and turns over two of them. In the first round, the highest revealed pair starts; ties are drawn at random. Later rounds start with the previous round's finisher.
-- On a turn, the center screen takes the top card of the draw pile or the discard pile. A discard must be swapped into the player's layout. A drawn card can be swapped in, or discarded so that the player turns over one of their face-down cards. Swaps can target face-up or face-down cards.
+- On a turn, the active player or the center screen takes the top card of the draw pile or the discard pile. A discard must be swapped into the player's layout. A drawn card can be swapped in, or discarded so that the player turns over one of their face-down cards. Swaps can target face-up or face-down cards.
 - A column of three equal face-up cards is discarded at once, on top of the card the turn replaced.
 - The first player with no face-down cards finishes the round. Everyone else plays one more turn. All cards are then turned over, matching columns are removed, and the layouts are scored. A finisher with a positive sum is doubled unless their sum is strictly the lowest.
 - When the draw pile runs out, the cards under the top discard are shuffled into a new draw pile.
@@ -122,9 +124,10 @@ Commands require the `revision` from the last snapshot. This makes actions condi
 
 | Action object | Device | Allowed phase |
 | --- | --- | --- |
+| `{"type":"set_order","order":[2,0,1]}` | Host player | `lobby`. Seats the players in this order, given as their current IDs. Every player gets a new `player_id`; the host stays the host in any seat. |
 | `{"type":"start"}` | Host player | `lobby`, with at least two players |
 | `{"type":"reveal_card","row":0,"column":2}` | Any player | `setup`, on one of their face-down cards, twice per round |
-| `{"type":"choose_pile","source":"draw"}` or `{"type":"choose_pile","source":"discard"}` | Pile | `choose_pile` |
+| `{"type":"choose_pile","source":"draw"}` or `{"type":"choose_pile","source":"discard"}` | Pile or active player | `choose_pile` |
 | `{"type":"place_card","row":0,"column":2}` | Active player | `place_card`. Swaps the held card with any card still in the layout. |
 | `{"type":"reject_card","row":0,"column":2}` | Active player | `place_card` with `source: "draw"`. Discards the drawn card and turns over that face-down card. |
 | `{"type":"next_round"}` | Host player | `round_over`. Deals the next round. Totals carry over. |
@@ -152,11 +155,12 @@ This example shows the active player's snapshot after the center device draws fo
   "rounds": [{"round":1,"finisher_id":0,"scores":[
     {"player_id":0,"card_total":12,"doubled":true,"score":24,"total":24},
     {"player_id":1,"card_total":58,"doubled":false,"score":58,"total":58}
-  ]}]
+  ]}],
+  "center_connected": true
 }
 ```
 
-`you` describes the session role without its token. Each layout is public, because nobody knows the values of the face-down cards, including their owner. A cell is a card value, `"hidden"` for a face-down card, or `"removed"` for a discarded column. `total` is the player's cumulative score, and `left` marks a player who left after the game finished. In the lobby, layouts and `piles` are `null`.
+`you` describes the session role without its token. Each layout is public, because nobody knows the values of the face-down cards, including their owner. A cell is a card value, `"hidden"` for a face-down card, or `"removed"` for a discarded column. `total` is the player's cumulative score, and `left` marks a player who left after the game finished. In the lobby, layouts and `piles` are `null`. `center_connected` is true while a center screen has an open event stream. It turns false eight seconds after the last one disconnects, so a reload goes unnoticed.
 
 `phase.type` is one of these:
 

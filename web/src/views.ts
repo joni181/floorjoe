@@ -1,15 +1,21 @@
 import type {
-  CellView, Finished, Layout, LinkStatus, Player, Role, RoundOver, Session, Snapshot,
+  CellView, ChoosePile, Finished, Layout, LinkStatus, PlaceCard, Player, Role, RoundOver, Session, Setup, Snapshot, Source,
 } from './api';
 import { lang, listNames, t } from './i18n';
 
 export type EntryMode = 'host' | 'join';
 export type InviteKind = 'players' | 'center';
 export type Draft = { name: string; room: string; pairing: string };
-/** What tapping a card does after drawing from the draw pile. */
-export type PlaceMode = 'exchange' | 'reject';
-/** A confirmation popup: ending the game or closing the lobby, with the seconds left before it can be confirmed. */
-export type Dialog = { kind: 'end' | 'close' | 'pair'; secondsLeft: number } | null;
+/** An open popup. `secondsLeft` counts down until ending the game or closing the lobby can be confirmed. */
+export type Dialog = { kind: 'end' | 'close' | 'pair' | 'seats'; secondsLeft: number } | null;
+export type TableState = {
+  /** Moves can be sent. */
+  enabled: boolean;
+  /** This player put the drawn card on the discard pile and still has to turn over a card. */
+  discarding: boolean;
+  /** Players see the piles on their own device. */
+  showPiles: boolean;
+};
 /** The open header dropdown: the language picker or the in-game menu. */
 export type Menu = 'lang' | 'main' | null;
 export type HeaderState = {
@@ -22,6 +28,8 @@ export type HeaderState = {
   canEnd: boolean;
   /** The host can show the center pairing link during the game. */
   canPair: boolean;
+  /** Whether this player's device shows the piles. `needed`: no center screen is connected, so it has to. */
+  piles: 'on' | 'off' | 'needed' | null;
 };
 
 export function escape(text: string | number): string {
@@ -66,13 +74,16 @@ function languagePicker(open: boolean): string {
   </div>`;
 }
 
-function gameMenu(open: boolean, canEnd: boolean, canPair: boolean): string {
+function gameMenu({ menu, canEnd, canPair, piles }: HeaderState): string {
+  const open = menu === 'main';
   return `<div class="dropdown">
     <button type="button" class="dropdown-toggle menu-toggle" data-action="menu" aria-haspopup="menu" aria-expanded="${open}" aria-label="${t.menu}"><span class="burger" aria-hidden="true"><i></i><i></i><i></i></span></button>
     ${open ? `<div class="dropdown-scrim" data-action="menu-dismiss"></div><div class="dropdown-panel" role="menu">
       <div role="group" aria-label="${t.language}">${LANGUAGES.map((option) =>
         `<button type="button" role="menuitemradio" aria-checked="${option.code === lang}" data-action="lang" data-lang="${option.code}" lang="${option.code}">${option.flag}<span>${option.name}</span></button>`).join('')}</div>
       <hr>
+      ${piles ? `<button type="button" role="menuitemcheckbox" aria-checked="${piles !== 'off'}" data-action="toggle-piles" ${piles === 'needed' ? 'disabled' : ''}>
+        <span>${t.showPiles}${piles === 'needed' ? `<small>${t.pilesNeeded}</small>` : ''}</span></button>` : ''}
       ${canPair ? `<button type="button" role="menuitem" aria-haspopup="dialog" data-action="pair-open">${t.pairCenterScreen}</button>` : ''}
       ${canEnd ? `<button type="button" role="menuitem" aria-haspopup="dialog" data-action="end-open">${t.endGame}</button>` : ''}
       <button type="button" role="menuitem" data-action="leave">${t.leaveDevice}</button>
@@ -81,11 +92,11 @@ function gameMenu(open: boolean, canEnd: boolean, canPair: boolean): string {
 }
 
 export function header(state: HeaderState): string {
-  const { role, room, inGame, menu, canEnd, canPair } = state;
+  const { role, room, inGame, menu } = state;
   return `<div class="top-inner">
     <a class="wordmark" href="/" aria-label="${t.home}"><span class="brand-mark" aria-hidden="true"></span>Floorjoe</a>
     <div class="top-meta">
-      ${inGame ? gameMenu(menu === 'main', canEnd, canPair) : `
+      ${inGame ? gameMenu(state) : `
         ${room ? `<span class="room-label">${t.room} <b>${escape(room)}</b></span>` : ''}
         ${!room && role ? `<a class="top-link" href="/">${t.switchScreen}</a>` : ''}
         ${languagePicker(menu === 'lang')}`}
@@ -160,17 +171,19 @@ export function pileEntry(draft: Draft, busy: boolean): string {
   </div>`;
 }
 
-function roster(snapshot: Snapshot, active?: number): string {
-  const viewer = snapshot.you;
-  return `<ol class="roster" aria-label="${t.players}">${snapshot.players.map((player, index) => {
-    const own = viewer.role === 'player' && viewer.player_id === player.id;
-    return `<li class="${player.id === active ? 'current' : ''}" ${player.id === active ? 'aria-current="true"' : ''}>
-      <span class="seat-number">${index + 1}</span><b>${escape(player.name)}</b>${own ? ` <small>${t.you}</small>` : ''}
-    </li>`;
-  }).join('')}</ol>`;
+/** Everyone in turn order. The host can move players so that the order matches the table. */
+function roster(snapshot: Snapshot, canArrange: boolean): string {
+  const own = viewerId(snapshot);
+  const last = snapshot.players.length - 1;
+  const arrow = (action: 'move-up' | 'move-down', id: number, label: string, disabled: boolean) =>
+    `<button type="button" class="move ${action}" data-action="${action}" data-player="${id}" aria-label="${label}" ${disabled ? 'disabled' : ''}><span class="caret" aria-hidden="true"></span></button>`;
+  return `<ol class="roster" aria-label="${t.players}">${snapshot.players.map(({ id, name }) => `<li>
+      <span class="seat-number">${id + 1}</span><b>${escape(name)}</b>${id === own ? ` <small>${t.you}</small>` : ''}
+      ${canArrange ? `<span class="moves">${arrow('move-up', id, t.moveUp(escape(name)), id === 0)}${arrow('move-down', id, t.moveDown(escape(name)), id === last)}</span>` : ''}
+    </li>`).join('')}</ol>`;
 }
 
-function invites(session: Session, kind: InviteKind): string {
+function invites(session: Session, kind: InviteKind, centerConnected: boolean): string {
   const isCenter = kind === 'center' && session.pileToken;
   const url = isCenter ? centerInvite(session.room, session.pileToken!) : playerInvite(session.room);
   const linkLabel = isCenter ? t.centerLink : t.playerLink;
@@ -182,7 +195,7 @@ function invites(session: Session, kind: InviteKind): string {
     <div class="invite-details">
       <canvas class="invite-qr" role="img" aria-label="${isCenter ? t.centerQr : t.playerQr}" data-qr="${escape(url)}"></canvas>
       <div>
-        <p>${isCenter ? t.centerScan : t.playerScan}</p>
+        <p>${!isCenter ? t.playerScan : centerConnected ? t.centerIsConnected : t.centerScan}</p>
         ${isCenter ? '' : `<strong class="invite-code">${escape(session.room)}</strong>`}
         <label class="link-field"><span>${linkLabel}</span><input aria-label="${linkLabel}" readonly value="${escape(url)}" /></label>
         <div class="link-actions">
@@ -202,14 +215,15 @@ function lobby(snapshot: Snapshot, session: Session, kind: InviteKind, enabled: 
       <h1>${center ? t.centerTitle : t.tableOpen}</h1>
       <p>${center ? t.centerPaired : host ? t.hostInvite : t.waitForHost}</p>
       <h2 class="roster-title">${t.atTable} <span>${snapshot.players.length} / 8</span></h2>
-      ${roster(snapshot)}
+      ${roster(snapshot, host && snapshot.players.length > 1)}
+      ${snapshot.players.length > 1 ? `<p class="muted">${host ? t.arrangeSeats : t.turnOrder}</p>` : ''}
       <div class="lobby-actions">
         ${host ? `<button class="button primary" data-action="start" ${!enabled || snapshot.players.length < 2 ? 'disabled' : ''}>${t.startGame}</button>` : ''}
         <button type="button" class="button outline" ${host ? 'aria-haspopup="dialog" data-action="close-lobby"' : 'data-action="leave-lobby"'}>${host ? t.closeLobby : t.leaveLobby}</button>
       </div>
       ${host && snapshot.players.length < 2 ? `<p class="muted">${t.needTwo}</p>` : ''}
     </section>
-    ${host ? invites(session, kind) : `<div class="lobby-art">${cardArt()}</div>`}
+    ${host ? invites(session, kind, snapshot.center_connected) : `<div class="lobby-art">${cardArt()}</div>`}
   </div>`;
 }
 
@@ -219,10 +233,6 @@ function nameOf(snapshot: Snapshot, id: number): string {
 
 function hiddenCount(layout: Layout): number {
   return layout.flat().filter((cell) => cell === 'hidden').length;
-}
-
-function visibleSum(layout: Layout): number {
-  return layout.flat().reduce<number>((sum, cell) => typeof cell === 'number' ? sum + cell : sum, 0);
 }
 
 function viewerId(snapshot: Snapshot): number | null {
@@ -256,168 +266,169 @@ function miniGrid(player: Player): string {
   }</div>`;
 }
 
+type SeatOptions = {
+  active?: number;
+  finisher?: number;
+  /** The card the active player holds. */
+  held?: number;
+};
+
+function seat(snapshot: Snapshot, player: Player, options: SeatOptions, relation = ''): string {
+  const current = player.id === options.active;
+  const held = current && options.held !== undefined
+    ? `<span class="held-card ${rankClass(options.held)}" role="img" aria-label="${t.holding(cardValue(options.held))}">${cardValue(options.held)}</span>`
+    : '';
+  return `<li class="seat ${relation ? 'neighbor' : ''} ${current ? 'current' : ''} ${player.left ? 'gone' : ''}" data-player="${player.id}" ${current ? 'aria-current="true"' : ''}>
+    <div class="seat-head">
+      <b>${escape(player.name)}</b>
+      <span class="seat-total">${cardValue(player.total)}<small> ${t.points}</small></span>
+      ${relation ? `<small class="relation">${relation}</small>` : ''}
+      ${player.id === viewerId(snapshot) ? `<small class="relation">${t.you}</small>` : ''}
+      ${player.id === options.finisher ? `<span class="tag">${t.out}</span>` : ''}
+      ${player.left ? `<span class="tag">${t.gone}</span>` : ''}
+    </div>
+    <div class="seat-board">${miniGrid(player)}${held}</div>
+  </li>`;
+}
+
 /** Everyone's public layout, with cumulative totals. */
-function seats(snapshot: Snapshot, options: { active?: number; finisher?: number; held?: number; skipOwn?: boolean } = {}): string {
-  const own = viewerId(snapshot);
-  const shown = snapshot.players.filter((player) => !(options.skipOwn && player.id === own));
-  if (!shown.length) return '';
-  return `<ol class="seats" aria-label="${t.players}">${shown.map((player) => {
-    const current = player.id === options.active;
-    const layout = player.layout ?? [];
-    const held = current && options.held !== undefined
-      ? `<span class="held-card ${rankClass(options.held)}" role="img" aria-label="${t.holding(cardValue(options.held))}" title="${t.holding(cardValue(options.held))}">${cardValue(options.held)}</span>`
-      : '';
-    return `<li class="seat ${current ? 'current' : ''} ${player.left ? 'gone' : ''}" data-player="${player.id}" ${current ? 'aria-current="true"' : ''}>
-      <div class="seat-head">
-        <span class="seat-number">${player.id + 1}</span>
-        <b>${escape(player.name)}</b>${player.id === own ? ` <small>${t.you}</small>` : ''}
-        ${player.id === options.finisher ? `<span class="tag">${t.out}</span>` : ''}
-        <span class="seat-total">${cardValue(player.total)}<small> ${t.points}</small></span>
-      </div>
-      ${miniGrid(player)}
-      <div class="seat-meta"><small>${player.left ? `<b>${t.gone}</b> · ` : ''}${t.layoutMeta(hiddenCount(layout), cardValue(visibleSum(layout)))}</small>${held}</div>
-    </li>`;
-  }).join('')}</ol>`;
+function seats(snapshot: Snapshot, options: SeatOptions): string {
+  return `<ol class="seats" aria-label="${t.players}">${snapshot.players.map((player) => seat(snapshot, player, options)).join('')}</ol>`;
 }
 
-function pileStatus(snapshot: Snapshot): string {
-  if (!snapshot.piles) return '';
-  const { draw_count: count, discard_top: top } = snapshot.piles;
-  return `<p class="pile-status"><span data-pile="draw">${t.drawPileCount(count)}</span> · <span data-pile="discard">${t.discard}: ${top === null ? t.empty : `<b>${cardValue(top)}</b>`}</span></p>`;
+/**
+ * The other players' layouts beside a player's own. The neighbors come first: the player before
+ * them decides what they can take, and the player after them gets what they discard.
+ */
+function opponents(snapshot: Snapshot, meId: number, options: SeatOptions): string {
+  const count = snapshot.players.length;
+  const inOrder = Array.from({ length: count - 1 }, (_, step) => snapshot.players[(meId + step + 1) % count]!);
+  const sorted = count > 2 ? [inOrder.at(-1)!, ...inOrder.slice(0, -1)] : inOrder;
+  const relation = (index: number) => count < 3 ? '' : index === 0 ? t.beforeYou : index === 1 ? t.afterYou : '';
+  const others = sorted.length - 2;
+  return `<aside class="opponents">
+    <ol class="seats" aria-label="${t.players}">${sorted.map((player, index) => seat(snapshot, player, options, relation(index))).join('')}</ol>
+    ${others > 0 ? `<button type="button" class="more-seats" data-action="seats-open" aria-haspopup="dialog" aria-label="${t.allLayouts}">+${others}</button>` : ''}
+  </aside>`;
 }
 
-/** The line above the title: the round, or the final-turn countdown once someone is out. */
-function kicker(snapshot: Snapshot, round: number, phase?: { active_player_id: number; final_turns: { finisher_id: number; remaining: number } | null }): string {
-  const final = phase?.final_turns;
-  if (!phase || !final) return `<span class="lap">${t.round(round)}</span>`;
-  const me = viewerId(snapshot);
-  const turns = t.turnsLeft(final.remaining);
-  const text = me === final.finisher_id ? t.youAreOut(turns)
-    : me === phase.active_player_id ? t.yourFinalTurn
-    : t.isOut(nameOf(snapshot, final.finisher_id), turns);
-  return `<span class="lap last-lap"><b>${t.lastLap}</b> ${text}</span>`;
-}
-
-/** The held card, or what the table is waiting for. It keeps the same size in every phase. */
-function hand(snapshot: Snapshot, mode: PlaceMode): string {
+function seatOptions(snapshot: Snapshot): SeatOptions {
   const phase = snapshot.phase;
-  const meId = viewerId(snapshot);
-  const me = snapshot.players.find((player) => player.id === meId);
-  let held = card('removed');
-  let label = '';
-  let detail = '';
-  let state = '';
-  if (phase.type === 'setup') {
-    const revealed = 12 - hiddenCount(me?.layout ?? []);
-    label = meId !== null && phase.waiting_for.includes(meId) ? t.setup : t.ready;
-    detail = `<small>${t.revealedOf(revealed)}</small>`;
-  } else if (phase.type === 'place_card' && meId === phase.active_player_id && snapshot.pending_card !== null) {
-    const fromDraw = phase.source === 'draw';
-    held = card(snapshot.pending_card);
-    state = 'holding';
-    label = fromDraw ? t.youDrew : t.youTook;
-    detail = fromDraw ? `<div class="switcher mode-switch" role="group" aria-label="${t.drawnCardChoice}">
-        <button type="button" data-action="mode-exchange" aria-pressed="${mode === 'exchange'}">${t.swapIn}</button>
-        <button type="button" data-action="mode-reject" aria-pressed="${mode === 'reject'}">${t.discardIt}</button>
-      </div>` : `<small>${t.mustSwap}</small>`;
-  } else if (phase.type === 'choose_pile' && meId === phase.active_player_id) {
-    const top = snapshot.piles?.discard_top;
-    held = card(null);
-    state = 'waiting';
-    label = t.yourPick;
-    detail = `<small>${t.pickHint(top === null || top === undefined ? null : cardValue(top))}</small>`;
-  } else if (phase.type === 'choose_pile') {
-    label = t.isUp(`<span class="who">${nameOf(snapshot, phase.active_player_id)}</span>`);
-    detail = `<small>${t.waitingForPile}</small>`;
-  } else if (phase.type === 'place_card') {
-    const name = `<span class="who">${nameOf(snapshot, phase.active_player_id)}</span>`;
-    held = card(phase.card);
-    label = phase.source === 'draw' ? t.drew(name) : t.took(name);
-    detail = `<small>${t.pickingSpot}</small>`;
+  if (phase.type !== 'choose_pile' && phase.type !== 'place_card') return {};
+  return {
+    active: phase.active_player_id,
+    finisher: phase.final_turns?.finisher_id,
+    held: phase.type === 'place_card' ? phase.card : undefined,
+  };
+}
+
+/** The line above the title: the round, and the countdown once someone is out. */
+function kicker(snapshot: Snapshot, phase: Setup | ChoosePile | PlaceCard, me?: Player): string {
+  const final = phase.type === 'setup' ? null : phase.final_turns;
+  let countdown = '';
+  if (final && phase.type !== 'setup') {
+    const turns = t.turnsLeft(final.remaining);
+    const text = me?.id === phase.active_player_id ? t.yourFinalTurn
+      : me?.id === final.finisher_id ? t.youAreOut(turns)
+      : t.isOut(nameOf(snapshot, final.finisher_id), turns);
+    countdown = `<span class="last-lap">${text}</span>`;
   }
-  return `<div class="hand ${state}">
-    <span class="hand-card">${held}</span>
-    <div class="hand-copy"><b>${label}</b>${detail}</div>
+  return `<div class="kicker">
+    <span>${t.round(phase.round)}</span>${countdown}${me ? `<span>${t.yourTotal(cardValue(me.total))}</span>` : ''}
   </div>`;
 }
 
-function playing(snapshot: Snapshot, enabled: boolean, mode: PlaceMode): string {
-  const phase = snapshot.phase;
-  if (phase.type !== 'setup' && phase.type !== 'choose_pile' && phase.type !== 'place_card') return '';
-  const meId = viewerId(snapshot);
-  const me = snapshot.players.find((player) => player.id === meId);
-  const center = snapshot.you.role === 'pile';
+/** `pile-stack` marks where cards leave from and land, for the animations. */
+function pileButton(source: Source, face: CellView | null, label: string, enabled: boolean): string {
+  const name = source === 'draw' ? t.drawPile : t.discardPile;
+  const value = source === 'draw' ? '' : `: ${face === null || face === 'removed' ? t.emptyPile : cellLabel(face)}`;
+  return `<button type="button" class="slot ${source}-pile" data-action="${source}" aria-label="${name}${value}" ${enabled ? '' : 'disabled'}>
+    <span class="pile-stack ${source === 'draw' && face === null ? 'stack-full' : ''}">${card(face)}</span>
+    <span class="slot-label">${label}</span>
+  </button>`;
+}
+
+/** The center screen: the round, whose turn it is, and the two piles. */
+function centerTable(snapshot: Snapshot, phase: Setup | ChoosePile | PlaceCard, enabled: boolean): string {
+  const { draw_count: count, discard_top: top } = snapshot.piles!;
+  const canPick = enabled && phase.type === 'choose_pile';
+  const title = phase.type === 'setup' ? t.revealTwoEach
+    : t.turnOf(`<span class="who">${nameOf(snapshot, phase.active_player_id)}</span>`);
+  return `<div class="center-table" data-key="play">
+    <div class="turn-copy">${kicker(snapshot, phase)}<h1>${title}</h1></div>
+    <div class="piles" role="group" aria-label="${t.centerPiles}">
+      ${pileButton('draw', count ? null : 'removed', t.drawPile, canPick && count > 0)}
+      ${pileButton('discard', top ?? 'removed', t.discardPile, canPick && top !== null)}
+    </div>
+  </div>`;
+}
+
+/** A player's own table: the neighbors, the turn, the card in hand with the piles, and their layout. */
+function playerTable(snapshot: Snapshot, phase: Setup | ChoosePile | PlaceCard, me: Player, state: TableState): string {
+  const { enabled, discarding, showPiles } = state;
+  const layout = me.layout!;
+  const top = snapshot.piles!.discard_top;
   let title: string;
-  let text: string;
-  let active: number | undefined;
+  let text = '';
   let canUse: (cell: CellView) => boolean = () => false;
+  let hand: CellView = 'removed';
+  let handLabel = t.onHand;
+  let canPick = false;
+  /** The drawn card can go to the discard pile, or come back from it until a card is turned over. */
+  let canDiscard = false;
+  let placing = false;
 
   if (phase.type === 'setup') {
-    const waiting = phase.waiting_for.map((id) => nameOf(snapshot, id));
-    const mine = meId !== null && phase.waiting_for.includes(meId);
     const previous = snapshot.rounds.at(-1);
-    const starts = previous ? t.startsThisRound(nameOf(snapshot, previous.finisher_id)) : t.highestPairStarts;
-    if (me?.layout && mine) {
+    if (phase.waiting_for.includes(me.id)) {
       title = t.revealTwo;
-      text = '';
+      text = previous ? t.startsThisRound(nameOf(snapshot, previous.finisher_id)) : t.highestPairStarts;
       canUse = (cell) => enabled && cell === 'hidden';
     } else {
-      title = center ? t.revealTwoEach : t.cardsRevealed;
-      text = `${t.waitingFor(listNames(waiting))} ${starts}`;
+      title = t.cardsRevealed;
+      text = t.waitingFor(listNames(phase.waiting_for.map((id) => nameOf(snapshot, id))));
     }
   } else {
-    active = phase.active_player_id;
-    const name = nameOf(snapshot, active);
-    const ownTurn = meId === active;
+    const name = nameOf(snapshot, phase.active_player_id);
+    const ownTurn = phase.active_player_id === me.id;
     title = ownTurn ? t.yourTurn : t.turnOf(`<span class="who">${name}</span>`);
     if (phase.type === 'choose_pile') {
-      text = ownTurn ? t.choosePile : center ? t.choosePileFor(name) : t.isChoosing(name);
+      canPick = enabled && ownTurn && showPiles;
+      if (ownTurn) text = showPiles ? t.choosePile : t.choosePileOnCenter;
     } else if (ownTurn) {
-      const rejecting = phase.source === 'draw' && mode === 'reject';
-      text = rejecting ? t.rejectHint : t.exchangeHint;
-      canUse = (cell) => enabled && (rejecting ? cell === 'hidden' : cell !== 'removed');
+      placing = true;
+      const drawn = phase.source === 'draw';
+      canDiscard = drawn && hiddenCount(layout) > 0;
+      canUse = (cell) => enabled && (discarding ? cell === 'hidden' : cell !== 'removed');
+      text = discarding ? t.turnOneOver : drawn ? t.swapOrDiscard : t.mustSwap;
+      if (!discarding) {
+        hand = phase.card;
+        handLabel = drawn ? t.youDrew : t.youTook;
+      }
     } else {
-      text = phase.source === 'discard'
-        ? t.tookFromDiscard(name, cardValue(phase.card))
-        : t.drewCard(name, phase.card, cardValue(phase.card));
+      hand = phase.card;
+      handLabel = phase.source === 'draw' ? t.drew(name) : t.took(name);
     }
   }
 
-  const intro = `<div class="turn-copy">
-    ${kicker(snapshot, phase.round, phase.type === 'setup' ? undefined : phase)}
-    <h1>${title}</h1>
-    <p>${text}</p>
+  const discardFace = discarding && phase.type === 'place_card' ? phase.card : top ?? 'removed';
+  return `<div class="board" data-key="play">
+    ${opponents(snapshot, me.id, seatOptions(snapshot))}
+    <div class="turn-copy">${kicker(snapshot, phase, me)}<h1>${title}</h1><p>${text}</p></div>
+    <div class="tray">
+      <div class="slot hand ${placing && !discarding ? 'holding' : ''}"><span class="hand-card">${card(hand)}</span><span class="slot-label">${handLabel}</span></div>
+      ${showPiles ? pileButton('draw', snapshot.piles!.draw_count ? null : 'removed', t.drawPile, canPick && snapshot.piles!.draw_count > 0) : '<span class="no-draw"></span>'}
+      ${showPiles || canDiscard
+        ? pileButton('discard', discardFace, t.discardPile, (canPick && top !== null) || (enabled && canDiscard))
+        : ''}
+    </div>
+    <div class="mine">${grid(me.id, layout, canUse)}</div>
   </div>`;
-  const finisher = phase.type === 'setup' ? undefined : phase.final_turns?.finisher_id;
-  const heldCard = phase.type === 'place_card' ? phase.card : undefined;
+}
 
-  if (center && snapshot.piles) {
-    const { draw_count: count, discard_top: discard } = snapshot.piles;
-    const canDraw = enabled && phase.type === 'choose_pile';
-    return `<div class="table center-table" data-key="play">
-      ${intro}
-      <div class="piles" aria-label="${t.centerPiles}">
-        <button type="button" class="pile-choice draw-pile" data-action="draw" ${canDraw && count ? '' : 'disabled'}>
-          <span class="pile-stack ${count ? 'stack-full' : ''}">${count ? card(null) : card('removed')}</span>
-          <strong>${t.drawPile}</strong><small>${t.cardsLeft(count)}</small>
-        </button>
-        <button type="button" class="pile-choice discard-pile" data-action="discard" ${canDraw && discard !== null ? '' : 'disabled'}>
-          <span class="pile-stack">${card(discard ?? 'removed')}</span>
-          <strong>${t.discardPile}</strong><small>${discard === null ? t.emptyPile : t.topCard(cardValue(discard))}</small>
-        </button>
-      </div>
-      ${seats(snapshot, { active, finisher, held: heldCard })}
-    </div>`;
-  }
-
-  return `<div class="table player-table" data-key="play">
-    ${intro}
-    ${hand(snapshot, mode)}
-    ${me?.layout ? grid(me.id, me.layout, canUse) : ''}
-    ${me ? `<p class="own-meta"><span>${t.pointsSoFar(cardValue(me.total))}</span><span>${t.layoutMeta(hiddenCount(me.layout ?? []), cardValue(visibleSum(me.layout ?? [])))}</span></p>` : ''}
-    ${pileStatus(snapshot)}
-    ${seats(snapshot, { active, finisher, held: heldCard, skipOwn: true })}
-  </div>`;
+function playing(snapshot: Snapshot, phase: Setup | ChoosePile | PlaceCard, state: TableState): string {
+  const me = snapshot.players.find((player) => player.id === viewerId(snapshot));
+  return me?.layout ? playerTable(snapshot, phase, me, state) : centerTable(snapshot, phase, state.enabled);
 }
 
 function scorePad(snapshot: Snapshot, winners: number[]): string {
@@ -444,7 +455,6 @@ function results(snapshot: Snapshot, phase: RoundOver | Finished, enabled: boole
   const host = snapshot.you.role === 'player' && snapshot.you.is_host;
   const last = snapshot.rounds.at(-1);
   const meId = viewerId(snapshot);
-  const me = snapshot.players.find((player) => player.id === meId);
   let title: string;
   let text = '';
   if (last) {
@@ -486,20 +496,34 @@ function results(snapshot: Snapshot, phase: RoundOver | Finished, enabled: boole
       ? `<button type="button" class="button primary" data-action="next-round" ${enabled ? '' : 'disabled'}>${t.dealRound(phase.round + 1)}</button>`
       : `<p class="muted">${t.hostDeals}</p>`;
   }
-  return `<div class="table results ${me?.layout ? 'with-grid' : ''}" data-key="results">
-    <section class="scores">
-      <span class="lap">${t.round(phase.round)}</span>
-      <h1>${title}</h1>
-      <p>${text}</p>
-      ${scorePad(snapshot, winners)}
-      ${button}
-    </section>
-    ${me?.layout ? `<section class="final-grid"><h2>${t.yourLayout}</h2>${grid(me.id, me.layout, () => false)}</section>` : ''}
-  </div>
-  <section class="table results-seats" data-key="results-seats">
-    <h2>${t.finalLayouts}</h2>
-    ${seats(snapshot, { finisher: last?.finisher_id })}
-  </section>`;
+  return `<div class="results" data-key="results">
+    <div class="results-body">
+      <section class="scores">
+        <div class="kicker"><span>${t.round(phase.round)}</span></div>
+        <h1>${title}</h1>
+        <p>${text}</p>
+        ${scorePad(snapshot, winners)}
+      </section>
+      <section class="final-layouts">
+        <h2>${t.finalLayouts}</h2>
+        ${seats(snapshot, { finisher: last?.finisher_id })}
+      </section>
+    </div>
+    <div class="result-bar">${button}</div>
+  </div>`;
+}
+
+/** Every layout at once, for phones that only have room for the two neighbors. */
+function seatsDialog(snapshot: Snapshot): string {
+  return `<div class="modal-backdrop" data-action="dialog-cancel">
+    <div class="modal seats-modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title" data-action="modal">
+      <h2 id="dialog-title">${t.allLayouts}</h2>
+      ${seats(snapshot, seatOptions(snapshot))}
+      <div class="modal-actions">
+        <button type="button" class="button primary small" data-action="dialog-cancel">${t.close}</button>
+      </div>
+    </div>
+  </div>`;
 }
 
 /** The center pairing link, for a center screen that joins after the game started. */
@@ -544,14 +568,15 @@ function confirmDialog(dialog: NonNullable<Dialog>): string {
 }
 
 export function roomView(
-  snapshot: Snapshot, session: Session, kind: InviteKind, enabled: boolean, mode: PlaceMode, dialog: Dialog = null,
+  snapshot: Snapshot, session: Session, kind: InviteKind, state: TableState, dialog: Dialog = null,
 ): string {
   const phase = snapshot.phase;
-  const contents = phase.type === 'lobby' ? lobby(snapshot, session, kind, enabled)
-    : phase.type === 'round_over' || phase.type === 'finished' ? results(snapshot, phase, enabled)
-    : playing(snapshot, enabled, mode);
+  const contents = phase.type === 'lobby' ? lobby(snapshot, session, kind, state.enabled)
+    : phase.type === 'round_over' || phase.type === 'finished' ? results(snapshot, phase, state.enabled)
+    : playing(snapshot, phase, state);
 
   const popup = !dialog ? ''
+    : dialog.kind === 'seats' ? seatsDialog(snapshot)
     : dialog.kind === 'pair' ? (session.pileToken ? pairDialog(session) : '')
     : confirmDialog(dialog);
   return `${contents}${popup}`;

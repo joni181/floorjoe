@@ -33,6 +33,7 @@ pub enum Rejection {
     RevealLimit,
     MustExchange,
     EmptyPile,
+    InvalidOrder,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +46,8 @@ pub struct Command {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Action {
     Start,
+    /// Seats the players in a new order, given as their current IDs.
+    SetOrder { order: Vec<usize> },
     NextRound,
     EndGame,
     Rematch,
@@ -113,6 +116,14 @@ pub struct Snapshot {
     piles: Option<PilesView>,
     rounds: Vec<RoundResult>,
     last_move: Option<LastMove>,
+    /// A center screen is connected. Without one, players pick piles on their own devices.
+    center_connected: bool,
+}
+
+impl Snapshot {
+    pub fn is_for_center(&self) -> bool {
+        matches!(self.you, Viewer::Pile)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -196,8 +207,13 @@ struct PilesView {
 
 pub struct Room {
     code: String,
+    /// Players in turn order.
     players: Vec<Player>,
+    /// The host keeps this role in any seat.
+    host_token: Uuid,
     pile_token: Uuid,
+    /// Open connections from center screens.
+    center_connections: usize,
     game: Option<Game>,
     revision: watch::Sender<u64>,
     /// The host closed the room. Every session ends.
@@ -207,7 +223,8 @@ pub struct Room {
 impl Room {
     pub fn new(code: String, host_name: String) -> Result<(Self, Session, Session), Rejection> {
         let host = Player::new(host_name)?;
-        let host_session = host.session(0);
+        let host_token = host.token;
+        let host_session = host.session(0, true);
         let pile_token = Uuid::new_v4();
         let pile_session = Session {
             token: pile_token,
@@ -217,7 +234,9 @@ impl Room {
         let room = Self {
             code,
             players: vec![host],
+            host_token,
             pile_token,
+            center_connections: 0,
             game: None,
             revision,
             closed: false,
@@ -233,7 +252,7 @@ impl Room {
             return Err(Rejection::RoomFull);
         }
         let player = Player::new(name)?;
-        let session = player.session(self.players.len());
+        let session = player.session(self.players.len(), false);
         self.players.push(player);
         self.advance_revision();
         Ok(session)
@@ -275,6 +294,36 @@ impl Room {
         Ok(())
     }
 
+    /// Seats the players in a new order. The order around the table is the turn order.
+    fn set_order(&mut self, order: &[usize]) -> Result<(), Rejection> {
+        if self.game.is_some() {
+            return Err(Rejection::WrongPhase);
+        }
+        let mut seats = order.to_vec();
+        seats.sort_unstable();
+        if !seats.into_iter().eq(0..self.players.len()) {
+            return Err(Rejection::InvalidOrder);
+        }
+        let tokens: Vec<Uuid> = order.iter().map(|&id| self.players[id].token).collect();
+        self.players
+            .sort_by_key(|player| tokens.iter().position(|&token| token == player.token));
+        Ok(())
+    }
+
+    pub fn center_connected(&mut self) {
+        self.center_connections += 1;
+        if self.center_connections == 1 {
+            self.advance_revision();
+        }
+    }
+
+    pub fn center_disconnected(&mut self) {
+        self.center_connections -= 1;
+        if self.center_connections == 0 {
+            self.advance_revision();
+        }
+    }
+
     pub fn snapshot(&self, token: Uuid) -> Result<Snapshot, Rejection> {
         Ok(self.view(self.viewer(token)?))
     }
@@ -298,6 +347,9 @@ impl Room {
                     return Err(Rejection::NeedPlayers);
                 }
                 self.game = Some(Game::new(self.players.len()));
+            }
+            (Action::SetOrder { order }, Viewer::Player { is_host: true, .. }) => {
+                self.set_order(&order)?;
             }
             (Action::NextRound, Viewer::Player { is_host: true, .. }) => {
                 self.game_mut()?.next_round()?;
@@ -325,8 +377,16 @@ impl Room {
             (Action::RevealCard { row, column }, Viewer::Player { player_id, .. }) => {
                 self.game_mut()?.reveal_setup_card(player_id, row, column)?;
             }
-            (Action::ChoosePile { source }, Viewer::Pile) => {
-                self.game_mut()?.choose_pile(source)?;
+            (Action::ChoosePile { source }, viewer) => {
+                let game = self.game_mut()?;
+                // The center screen serves whoever is up. A player only picks for themselves.
+                if let Viewer::Player { player_id, .. } = viewer
+                    && matches!(game.step, Step::ChoosePile)
+                    && player_id != game.active
+                {
+                    return Err(Rejection::NotYourTurn);
+                }
+                game.choose_pile(source)?;
             }
             (Action::PlaceCard { row, column }, Viewer::Player { player_id, .. }) => {
                 self.game_mut()?.exchange(player_id, row, column)?;
@@ -338,7 +398,8 @@ impl Room {
         }
 
         self.advance_revision();
-        Ok(self.view(viewer))
+        // The command may have moved this player to another seat.
+        self.snapshot(token)
     }
 
     fn game_mut(&mut self) -> Result<&mut Game, Rejection> {
@@ -359,8 +420,15 @@ impl Room {
         self.players
             .iter()
             .position(|player| player.token == token && !player.left)
-            .map(Viewer::player)
+            .map(|player_id| self.player_viewer(player_id))
             .ok_or(Rejection::Unauthorized)
+    }
+
+    fn player_viewer(&self, player_id: usize) -> Viewer {
+        Viewer::Player {
+            player_id,
+            is_host: self.players[player_id].token == self.host_token,
+        }
     }
 
     fn view(&self, viewer: Viewer) -> Snapshot {
@@ -396,15 +464,7 @@ impl Room {
             }),
             rounds: game.map_or_else(Vec::new, |game| game.history.clone()),
             last_move: game.and_then(|game| game.last_move.clone()),
-        }
-    }
-}
-
-impl Viewer {
-    fn player(player_id: usize) -> Self {
-        Self::Player {
-            player_id,
-            is_host: player_id == 0,
+            center_connected: self.center_connections > 0,
         }
     }
 }
@@ -422,10 +482,10 @@ impl Player {
         })
     }
 
-    fn session(&self, id: usize) -> Session {
+    fn session(&self, player_id: usize, is_host: bool) -> Session {
         Session {
             token: self.token,
-            viewer: Viewer::player(id),
+            viewer: Viewer::Player { player_id, is_host },
         }
     }
 }
